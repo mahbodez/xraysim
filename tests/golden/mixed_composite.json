@@ -1,0 +1,10 @@
+{
+  "shape": [
+    48,
+    48
+  ],
+  "mean": 220.49392361111111,
+  "std": 778.2635613788058,
+  "seed": 20260101,
+  "note": "regenerate with XRAYSIM_UPDATE_GOLDEN=1"
+}

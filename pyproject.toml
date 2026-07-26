@@ -1,0 +1,117 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xraysim"
+version = "0.1.0"
+description = "Real-time, physically-grounded X-ray projection engine with a DCC-style GUI and headless API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Mahbod Issaiy" }]
+keywords = ["x-ray", "radiography", "DRR", "simulation", "medical-imaging", "warp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "warp-lang>=1.0",
+    "trimesh>=4.0",
+    "manifold3d>=2.3",
+    "pydicom>=2.4",
+    "nibabel>=5.1",
+    "SimpleITK>=2.3",
+    "Pillow>=10.0",
+    "tifffile>=2023.7",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.6", "moderngl>=5.8", "pyqtgraph>=0.13"]
+rest = ["fastapi>=0.104", "uvicorn>=0.24"]
+dev = ["pytest>=7.4", "pytest-cov>=4.1", "ruff>=0.1", "mypy>=1.7"]
+
+[project.scripts]
+xraysim = "xraysim.api.cli:main"
+xraysim-gui = "xraysim.gui.app:main"
+
+[project.urls]
+Homepage = "https://github.com/mahbodez/xraysim"
+
+[tool.setuptools.packages.find]
+include = ["xraysim*"]
+
+[tool.setuptools.package-data]
+xraysim = ["data/*.npz", "data/*.json"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
+ignore = [
+    "N803",  # physics notation: argument names like E, N_eff
+    "N806",  # physics notation: local variables like E, T_p
+    "B905",  # zip strict= is noise here
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+"tools/*" = ["E501"]
+# SimpleITK is conventionally imported as `sitk`; the kernel module as `K`.
+"xraysim/geometry/volume_io.py" = ["N813"]
+"xraysim/render/pass_geometry.py" = ["N812"]
+"xraysim/render/pass_spectral.py" = ["N812"]
+"xraysim/render/backend.py" = ["N818"]
+# Warp's DSL needs explicit int()/float() to declare a *mutable* kernel local;
+# a bare literal becomes a compile-time constant and fails to compile in a loop.
+"xraysim/render/kernels_warp.py" = ["RUF046", "UP018"]
+# Qt signals and overridden Qt methods are mixedCase by convention.
+"xraysim/gui/**" = ["N802", "N815"]
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+ignore_missing_imports = true
+
+# Section 17: strict on the physics/core modules.
+[[tool.mypy.overrides]]
+module = [
+    "xraysim.core.*",
+    "xraysim.materials.*",
+    "xraysim.spectra.*",
+    "xraysim.render.*",
+    "xraysim.api.*",
+]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_return_any = true
+strict_equality = true
+
+# Warp kernels are not type-checkable by mypy (they use a DSL subset).
+[[tool.mypy.overrides]]
+module = ["xraysim.render.kernels_warp"]
+disallow_untyped_defs = false
+ignore_errors = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "validation: physics validation suite (section 12), run with -m validation",
+    "slow: long-running tests",
+    "gui: requires PySide6 and a display",
+    "cuda: requires a CUDA device",
+]
+filterwarnings = ["ignore::DeprecationWarning"]

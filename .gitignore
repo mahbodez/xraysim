@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Warp kernel cache
+warp_cache/
+
+# Local render output
+out/
+dataset/
+*.tiff
+*.tif
+!tests/golden/**/*.tif
+
+# Large downloaded raw data (regenerate with tools/build_xcom_tables.py)
+tools/_cache/

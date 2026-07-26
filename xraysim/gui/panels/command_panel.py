@@ -1,0 +1,532 @@
+"""The Max-style Command Panel (specification sections 10.2 and 1.1).
+
+Tabs: **Create | Modify | Display | Render**.
+
+Section 1.1 resolves the "modifier stack versus rigid geometry" conflict: a modifier
+stack is meaningless when nothing is deformed, so the Modify tab hosts a **property
+stack** -- Transform, Material Assignment, Priority, Render Flags, Display Overrides --
+presented in the same vertical-rollout idiom as Max's stack. It is *not* a geometry
+evaluation graph, and no general modifier system exists behind it.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import numpy as np
+from PySide6 import QtCore, QtWidgets
+
+from xraysim.core.commands import (
+    SetAttributeCommand,
+    SetMaterialCommand,
+    SetPriorityCommand,
+    TransformCommand,
+)
+from xraysim.core.events import ChangeKind
+from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode
+from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz
+from xraysim.materials.presets import preset_names
+
+if TYPE_CHECKING:  # pragma: no cover
+    from xraysim.core.commands import CommandStack
+    from xraysim.core.scene import Scene
+
+
+class Rollout(QtWidgets.QGroupBox):
+    """A collapsible titled section, in the Max rollout idiom."""
+
+    def __init__(self, title: str, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(title, parent)
+        self.setCheckable(True)
+        self.setChecked(True)
+        self.body = QtWidgets.QFormLayout(self)
+        self.body.setContentsMargins(8, 6, 8, 6)
+        self.body.setSpacing(4)
+        self.toggled.connect(self._toggle)
+
+    def _toggle(self, on: bool) -> None:
+        """Collapse or expand the rollout body."""
+        for i in range(self.body.count()):
+            item = self.body.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setVisible(on)
+
+
+def _spin(
+    minimum: float, maximum: float, step: float = 1.0, decimals: int = 3
+) -> QtWidgets.QDoubleSpinBox:
+    """A configured double spin box."""
+    box = QtWidgets.QDoubleSpinBox()
+    box.setRange(minimum, maximum)
+    box.setSingleStep(step)
+    box.setDecimals(decimals)
+    box.setKeyboardTracking(False)
+    return box
+
+
+class CommandPanel(QtWidgets.QTabWidget):
+    """The right-hand command panel."""
+
+    renderRequested = QtCore.Signal()
+    sceneEdited = QtCore.Signal()
+
+    def __init__(
+        self, scene: Scene, stack: CommandStack, parent: QtWidgets.QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.scene = scene
+        self.stack = stack
+        self.node_id: str | None = None
+        self._updating = False
+
+        self.setTabPosition(QtWidgets.QTabWidget.TabPosition.North)
+        self.addTab(self._build_create(), "Create")
+        self.addTab(self._build_modify(), "Modify")
+        self.addTab(self._build_display(), "Display")
+        self.addTab(self._build_render(), "Render")
+        self.setCurrentIndex(1)
+
+    # ------------------------------------------------------------------ Create
+    def _build_create(self) -> QtWidgets.QWidget:
+        """Primitive and asset creation."""
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        primitives = Rollout("Primitives")
+        for label, kind in (
+            ("Box", "box"), ("Sphere", "sphere"), ("Cylinder", "cylinder"),
+        ):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(lambda _=False, k=kind: self._create_primitive(k))
+            primitives.body.addRow(button)
+        layout.addWidget(primitives)
+
+        assets = Rollout("Import")
+        mesh_button = QtWidgets.QPushButton("Import Mesh (OBJ/STL/PLY)...")
+        mesh_button.clicked.connect(lambda: self.window().import_mesh())  # type: ignore[attr-defined]
+        volume_button = QtWidgets.QPushButton("Import Volume (DICOM/NIfTI)...")
+        volume_button.clicked.connect(lambda: self.window().import_volume())  # type: ignore[attr-defined]
+        assets.body.addRow(mesh_button)
+        assets.body.addRow(volume_button)
+        layout.addWidget(assets)
+
+        layout.addStretch(1)
+        return page
+
+    def _create_primitive(self, kind: str) -> None:
+        """Add an analytic primitive, useful for phantoms and quick tests."""
+        import trimesh
+
+        from xraysim.core.commands import AddNodeCommand
+        from xraysim.geometry.mesh_health import assess_mesh
+
+        if kind == "box":
+            mesh = trimesh.creation.box(extents=[100.0, 100.0, 100.0])
+        elif kind == "sphere":
+            mesh = trimesh.creation.icosphere(subdivisions=4, radius=50.0)
+        else:
+            mesh = trimesh.creation.cylinder(radius=40.0, height=120.0, sections=64)
+
+        index = self.scene.materials.ensure("Water")
+        node = MeshNode(
+            name=f"{kind}_{len(self.scene) + 1}",
+            vertices=np.asarray(mesh.vertices, dtype=np.float32),
+            faces=np.asarray(mesh.faces, dtype=np.int32),
+            material_index=index,
+            priority=self.scene.materials[index].priority,
+        )
+        node.health = assess_mesh(node.vertices, node.faces, check_self_intersections=False)
+        self.stack.execute(AddNodeCommand(node))
+        self.sceneEdited.emit()
+
+    # ------------------------------------------------------------------ Modify
+    def _build_modify(self) -> QtWidgets.QWidget:
+        """The property stack (section 1.1)."""
+        page = QtWidgets.QScrollArea()
+        page.setWidgetResizable(True)
+        inner = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(inner)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        self.name_label = QtWidgets.QLabel("(no selection)")
+        self.name_label.setStyleSheet("font-weight: bold; padding: 4px;")
+        layout.addWidget(self.name_label)
+
+        note = QtWidgets.QLabel(
+            "Property stack — not a geometry modifier stack.\n"
+            "Geometry is rigid (specification section 1.1)."
+        )
+        note.setStyleSheet("color: #9a9a9a; font-size: 11px; padding: 0 4px 4px 4px;")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        # --- Transform ---
+        self.transform_rollout = Rollout("Transform")
+        self.pos_spins = [_spin(-1e6, 1e6, 1.0, 3) for _ in range(3)]
+        self.rot_spins = [_spin(-360.0, 360.0, 1.0, 3) for _ in range(3)]
+        self.scale_spins = [_spin(0.001, 1000.0, 0.01, 4) for _ in range(3)]
+        for label, spins in (
+            ("Position (mm)", self.pos_spins),
+            ("Rotation (deg)", self.rot_spins),
+            ("Scale", self.scale_spins),
+        ):
+            row = QtWidgets.QWidget()
+            row_layout = QtWidgets.QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            for axis, spin in zip("XYZ", spins):
+                row_layout.addWidget(QtWidgets.QLabel(axis))
+                row_layout.addWidget(spin)
+                spin.valueChanged.connect(self._apply_transform)
+            self.transform_rollout.body.addRow(label, row)
+        layout.addWidget(self.transform_rollout)
+
+        # --- Material assignment ---
+        self.material_rollout = Rollout("Material Assignment")
+        self.material_combo = QtWidgets.QComboBox()
+        self.material_combo.addItems(preset_names())
+        self.material_combo.currentTextChanged.connect(self._apply_material)
+        self.material_rollout.body.addRow("Material", self.material_combo)
+        self.density_label = QtWidgets.QLabel("-")
+        self.material_rollout.body.addRow("Density", self.density_label)
+        layout.addWidget(self.material_rollout)
+
+        # --- Priority ---
+        self.priority_rollout = Rollout("Priority")
+        self.priority_spin = QtWidgets.QSpinBox()
+        self.priority_spin.setRange(-1000, 1000)
+        self.priority_spin.setKeyboardTracking(False)
+        self.priority_spin.valueChanged.connect(self._apply_priority)
+        self.priority_rollout.body.addRow("Overlap priority", self.priority_spin)
+        hint = QtWidgets.QLabel(
+            "Higher wins where objects overlap.\nNested anatomy needs no booleans."
+        )
+        hint.setStyleSheet("color: #9a9a9a; font-size: 11px;")
+        hint.setWordWrap(True)
+        self.priority_rollout.body.addRow(hint)
+        layout.addWidget(self.priority_rollout)
+
+        # --- Render flags ---
+        self.flags_rollout = Rollout("Render Flags")
+        self.visible_check = QtWidgets.QCheckBox("Visible")
+        self.renderable_check = QtWidgets.QCheckBox("Renderable (X-ray)")
+        self.visible_check.toggled.connect(self._apply_flags)
+        self.renderable_check.toggled.connect(self._apply_flags)
+        self.flags_rollout.body.addRow(self.visible_check)
+        self.flags_rollout.body.addRow(self.renderable_check)
+        layout.addWidget(self.flags_rollout)
+
+        # --- Mesh health ---
+        self.health_rollout = Rollout("Mesh Health")
+        self.health_label = QtWidgets.QLabel("-")
+        self.health_label.setWordWrap(True)
+        self.health_rollout.body.addRow(self.health_label)
+        layout.addWidget(self.health_rollout)
+
+        layout.addStretch(1)
+        page.setWidget(inner)
+        return page
+
+    # ------------------------------------------------------------------ Display
+    def _build_display(self) -> QtWidgets.QWidget:
+        """Viewport display overrides."""
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        rollout = Rollout("Viewport")
+        self.grid_check = QtWidgets.QCheckBox("Show grid (G)")
+        self.grid_check.setChecked(True)
+        self.edged_check = QtWidgets.QCheckBox("Edged faces (F4)")
+        self.shading_combo = QtWidgets.QComboBox()
+        self.shading_combo.addItems(["Shaded", "Wireframe", "X-ray (ActiveShade)"])
+        rollout.body.addRow("Shading", self.shading_combo)
+        rollout.body.addRow(self.grid_check)
+        rollout.body.addRow(self.edged_check)
+        layout.addWidget(rollout)
+
+        snap = Rollout("Snapping")
+        self.snap_check = QtWidgets.QCheckBox("Grid snap (S)")
+        self.angle_snap_check = QtWidgets.QCheckBox("Angle snap (A)")
+        self.snap_step = _spin(0.01, 1000.0, 1.0, 2)
+        self.snap_step.setValue(10.0)
+        self.angle_step = _spin(0.1, 90.0, 1.0, 1)
+        self.angle_step.setValue(5.0)
+        snap.body.addRow(self.snap_check)
+        snap.body.addRow("Grid step (mm)", self.snap_step)
+        snap.body.addRow(self.angle_snap_check)
+        snap.body.addRow("Angle step (deg)", self.angle_step)
+        layout.addWidget(snap)
+
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ Render
+    def _build_render(self) -> QtWidgets.QWidget:
+        """Technique factors and render controls."""
+        page = QtWidgets.QScrollArea()
+        page.setWidgetResizable(True)
+        inner = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(inner)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        preset_rollout = Rollout("Technique Preset")
+        self.preset_combo = QtWidgets.QComboBox()
+        from xraysim.api.presets import TECHNIQUES
+
+        self.preset_combo.addItems(list(TECHNIQUES))
+        apply_button = QtWidgets.QPushButton("Apply preset")
+        apply_button.clicked.connect(self._apply_technique)
+        preset_rollout.body.addRow(self.preset_combo)
+        preset_rollout.body.addRow(apply_button)
+        layout.addWidget(preset_rollout)
+
+        source_rollout = Rollout("Source")
+        self.kvp_spin = _spin(40.0, 150.0, 1.0, 1)
+        self.mas_spin = _spin(0.01, 1000.0, 0.5, 2)
+        self.al_spin = _spin(0.0, 20.0, 0.1, 2)
+        self.cu_spin = _spin(0.0, 5.0, 0.05, 3)
+        self.heel_check = QtWidgets.QCheckBox("Heel effect")
+        self.heel_check.setChecked(True)
+        for label, widget in (
+            ("kVp", self.kvp_spin), ("mAs", self.mas_spin),
+            ("Inherent Al (mm)", self.al_spin), ("Added Cu (mm)", self.cu_spin),
+        ):
+            source_rollout.body.addRow(label, widget)
+            widget.valueChanged.connect(self._apply_source)
+        source_rollout.body.addRow(self.heel_check)
+        self.heel_check.toggled.connect(self._apply_source)
+        layout.addWidget(source_rollout)
+
+        quality_rollout = Rollout("Beam Quality")
+        self.quality_label = QtWidgets.QLabel("-")
+        self.quality_label.setWordWrap(True)
+        self.quality_label.setStyleSheet("font-family: monospace; font-size: 11px;")
+        quality_rollout.body.addRow(self.quality_label)
+        layout.addWidget(quality_rollout)
+
+        geometry_rollout = Rollout("Geometry")
+        self.sid_spin = _spin(100.0, 5000.0, 10.0, 1)
+        self.sid_spin.setValue(1800.0)
+        self.view_combo = QtWidgets.QComboBox()
+        self.view_combo.addItems(["PA", "AP", "LATERAL", "RLAT", "AXIAL"])
+        place_button = QtWidgets.QPushButton("Place source and detector")
+        place_button.clicked.connect(self._place_geometry)
+        geometry_rollout.body.addRow("SID (mm)", self.sid_spin)
+        geometry_rollout.body.addRow("View", self.view_combo)
+        geometry_rollout.body.addRow(place_button)
+        layout.addWidget(geometry_rollout)
+
+        render_rollout = Rollout("Render")
+        self.noise_check = QtWidgets.QCheckBox("Quantum + electronic noise")
+        self.noise_check.setChecked(True)
+        self.postproc_check = QtWidgets.QCheckBox("Cosmetic post-processing")
+        self.postproc_check.setChecked(True)
+        warn = QtWidgets.QLabel("non-physical / appearance only")
+        warn.setStyleSheet("color: #d9a441; font-size: 11px;")
+        render_button = QtWidgets.QPushButton("Render (full quality)")
+        render_button.clicked.connect(self.renderRequested.emit)
+        render_rollout.body.addRow(self.noise_check)
+        render_rollout.body.addRow(self.postproc_check)
+        render_rollout.body.addRow(warn)
+        render_rollout.body.addRow(render_button)
+        layout.addWidget(render_rollout)
+
+        layout.addStretch(1)
+        page.setWidget(inner)
+        return page
+
+    # ------------------------------------------------------------------ binding
+    def set_node(self, node_id: str | None) -> None:
+        """Bind the Modify tab to a node."""
+        self.node_id = node_id
+        node = self.scene.get(node_id) if node_id else None
+        self._updating = True
+        try:
+            if node is None:
+                self.name_label.setText("(no selection)")
+                return
+            self.name_label.setText(f"{node.name}  [{node.kind.value}]")
+
+            t = node.transform
+            for spin, value in zip(self.pos_spins, t.translation):
+                spin.setValue(float(value))
+            for spin, value in zip(self.rot_spins, quat_to_euler_xyz(t.rotation)):
+                spin.setValue(float(np.degrees(value)))
+            for spin, value in zip(self.scale_spins, t.scale):
+                spin.setValue(float(value))
+
+            is_mesh = isinstance(node, MeshNode)
+            self.material_rollout.setVisible(is_mesh)
+            if is_mesh:
+                material = self.scene.materials[node.material_index]
+                index = self.material_combo.findText(material.name)
+                if index >= 0:
+                    self.material_combo.setCurrentIndex(index)
+                self.density_label.setText(f"{material.density:.4f} g/cm3")
+
+            self.priority_spin.setValue(node.priority)
+            self.visible_check.setChecked(node.visible)
+            self.renderable_check.setChecked(node.renderable)
+
+            health = getattr(node, "health", None)
+            self.health_rollout.setVisible(health is not None)
+            if health is not None:
+                colour = {"ok": "#63b56a", "warning": "#d9a441", "error": "#d95c4a"}[
+                    health.severity
+                ]
+                self.health_label.setText(health.summary())
+                self.health_label.setStyleSheet(f"color: {colour}; font-size: 11px;")
+
+            self.transform_rollout.setVisible(
+                not isinstance(node, (SourceNode, DetectorNode)) or True
+            )
+        finally:
+            self._updating = False
+
+    def refresh_beam_quality(self) -> None:
+        """Recompute and display HVL and related numbers (section 4.2)."""
+        node = self.scene.source_node
+        if node is None or node.source is None:
+            return
+        from xraysim.spectra.hvl import beam_quality
+
+        q = beam_quality(node.source.spectrum())
+        self.quality_label.setText(
+            f"HVL1  {q.hvl1_mm_al:7.3f} mm Al\n"
+            f"HVL2  {q.hvl2_mm_al:7.3f} mm Al\n"
+            f"HC    {q.homogeneity_coefficient:7.3f}\n"
+            f"<E>   {q.mean_energy_kev:7.2f} keV\n"
+            f"Kair  {q.air_kerma_ugy:7.2f} uGy @1 m"
+        )
+
+    # ------------------------------------------------------------------ actions
+    def _apply_transform(self) -> None:
+        """Numeric transform entry (section 10.3)."""
+        if self._updating or not self.node_id:
+            return
+        from xraysim.core.transform import Transform
+
+        node = self.scene.get(self.node_id)
+        if node is None:
+            return
+        transform = Transform(
+            translation=np.array([s.value() for s in self.pos_spins]),
+            rotation=quat_from_euler_xyz(
+                *[np.radians(s.value()) for s in self.rot_spins]
+            ),
+            scale=np.array([s.value() for s in self.scale_spins]),
+        )
+        self.stack.execute(TransformCommand(self.node_id, transform))
+        self.sceneEdited.emit()
+
+    def _apply_material(self, name: str) -> None:
+        """Material assignment."""
+        if self._updating or not self.node_id or not name:
+            return
+        node = self.scene.get(self.node_id)
+        if not isinstance(node, MeshNode):
+            return
+        self.stack.execute(SetMaterialCommand(self.node_id, name))
+        self.density_label.setText(
+            f"{self.scene.materials[node.material_index].density:.4f} g/cm3"
+        )
+        self.sceneEdited.emit()
+
+    def _apply_priority(self, value: int) -> None:
+        """Overlap priority."""
+        if self._updating or not self.node_id:
+            return
+        self.stack.execute(SetPriorityCommand(self.node_id, value))
+        self.sceneEdited.emit()
+
+    def _apply_flags(self) -> None:
+        """Visibility and renderability."""
+        if self._updating or not self.node_id:
+            return
+        from xraysim.core.commands import SetVisibilityCommand
+
+        node = self.scene.get(self.node_id)
+        if node is None:
+            return
+        if node.visible != self.visible_check.isChecked():
+            self.stack.execute(
+                SetVisibilityCommand(self.node_id, self.visible_check.isChecked())
+            )
+        if node.renderable != self.renderable_check.isChecked():
+            self.stack.execute(
+                SetAttributeCommand(
+                    self.node_id, "renderable", self.renderable_check.isChecked(),
+                    ChangeKind.OBJECT_VISIBILITY,
+                )
+            )
+        self.sceneEdited.emit()
+
+    def _apply_source(self) -> None:
+        """Technique factors -- these invalidate only the spectral pass (section 7.3)."""
+        if self._updating:
+            return
+        node = self.scene.source_node
+        if node is None or node.source is None:
+            return
+        from xraysim.spectra.filtration import Filter
+
+        source = node.source
+        source.kvp = self.kvp_spin.value()
+        source.mas = self.mas_spin.value()
+        source.inherent_filtration_mm_al = self.al_spin.value()
+        source.added_filters = (
+            [Filter("Copper", self.cu_spin.value())] if self.cu_spin.value() > 0 else []
+        )
+        source.heel_enabled = self.heel_check.isChecked()
+        source.invalidate()
+
+        from xraysim.core.events import SceneChanged
+
+        self.scene.changed.emit(SceneChanged(ChangeKind.SOURCE_SPECTRUM))
+        self.refresh_beam_quality()
+        self.sceneEdited.emit()
+
+    def _apply_technique(self) -> None:
+        """Apply a named clinical preset (section 4.3)."""
+        from xraysim.api.presets import TECHNIQUES
+        from xraysim.detector.grid import grid_preset
+
+        preset = TECHNIQUES[self.preset_combo.currentText()]
+        source_node = self.scene.source_node
+        detector_node = self.scene.detector_node
+        if source_node is None or detector_node is None:
+            return
+        source_node.source = preset.make_source()
+        if detector_node.detector is not None:
+            detector_node.detector.grid = grid_preset(preset.grid)
+
+        self._updating = True
+        try:
+            self.kvp_spin.setValue(preset.kvp)
+            self.mas_spin.setValue(preset.mas)
+            self.al_spin.setValue(preset.inherent_filtration_mm_al)
+            self.cu_spin.setValue(
+                next((t for m, t in preset.added_filters if m == "Copper"), 0.0)
+            )
+            self.sid_spin.setValue(preset.sid_mm)
+            index = self.view_combo.findText(preset.view)
+            if index >= 0:
+                self.view_combo.setCurrentIndex(index)
+        finally:
+            self._updating = False
+
+        self._place_geometry()
+        self.refresh_beam_quality()
+
+    def _place_geometry(self) -> None:
+        """Position the source and detector for the chosen view."""
+        try:
+            self.scene.place_source_detector(
+                sid=self.sid_spin.value(), view=self.view_combo.currentText()
+            )
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "Cannot place geometry", str(exc))
+            return
+        self.sceneEdited.emit()
