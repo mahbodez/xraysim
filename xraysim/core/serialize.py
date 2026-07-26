@@ -13,6 +13,7 @@ failing deep inside an importer.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -117,21 +118,54 @@ def _resolve(path_str: str | None, base_dir: Path | None) -> Path | None:
     return (base_dir / p).resolve() if base_dir else p
 
 
+@dataclass
+class _CommonNodeFields:
+    """The fields every node record carries.
+
+    A typed record rather than a ``dict`` because these are splatted into node
+    constructors: an untyped mapping makes every such call unverifiable, which is exactly
+    where a renamed field would slip through unnoticed.
+    """
+
+    name: str
+    node_id: str
+    transform: Transform
+    visible: bool
+    renderable: bool
+    priority: int
+    metadata: dict[str, Any]
+
+    @classmethod
+    def parse(cls, record: dict[str, Any], transform: Transform) -> _CommonNodeFields:
+        """Extract the shared fields from a node record."""
+        return cls(
+            name=str(record.get("name", "node")),
+            node_id=str(record.get("node_id")),
+            transform=transform,
+            visible=bool(record.get("visible", True)),
+            renderable=bool(record.get("renderable", True)),
+            priority=int(record.get("priority", 0)),
+            metadata=dict(record.get("metadata", {})),
+        )
+
+    def apply_to(self, node: Any) -> None:
+        """Copy the shared fields onto an already-constructed node."""
+        node.name = self.name
+        node.node_id = self.node_id
+        node.transform = self.transform
+        node.visible = self.visible
+        node.renderable = self.renderable
+        node.priority = self.priority
+        node.metadata.update(self.metadata)
+
+
 def _node_from_dict(
     record: dict[str, Any], base_dir: Path | None, strict: bool, scene: Scene
 ) -> Any:
     """Rebuild one node, re-importing its asset if it has one."""
     kind = record.get("kind")
     transform = Transform.from_dict(record.get("transform", {}))
-    common = {
-        "name": str(record.get("name", "node")),
-        "node_id": str(record.get("node_id")),
-        "transform": transform,
-        "visible": bool(record.get("visible", True)),
-        "renderable": bool(record.get("renderable", True)),
-        "priority": int(record.get("priority", 0)),
-        "metadata": dict(record.get("metadata", {})),
-    }
+    common = _CommonNodeFields.parse(record, transform)
 
     if kind == "mesh":
         path = _resolve(record.get("source_path"), base_dir)
@@ -143,21 +177,19 @@ def _node_from_dict(
                     "section 1); move the scene and its data together."
                 )
             logger.warning("%s -- creating an empty node", msg)
-            return MeshNode(**common, material_index=int(record.get("material_index", 0)))
+            empty = MeshNode(
+                name=common.name, material_index=int(record.get("material_index", 0))
+            )
+            common.apply_to(empty)
+            return empty
 
         from xraysim.geometry.mesh_io import MeshImportOptions, load_mesh_file
 
-        scale = float(common["metadata"].get("scale_to_mm", 1.0))
+        scale = float(common.metadata.get("scale_to_mm", 1.0))
         nodes = load_mesh_file(path, MeshImportOptions(scale_to_mm=scale))
         # A multi-object file was split into several nodes at import; match by name.
-        chosen = next((n for n in nodes if n.name == common["name"]), nodes[0])
-        chosen.name = common["name"]
-        chosen.node_id = common["node_id"]
-        chosen.transform = transform
-        chosen.visible = common["visible"]
-        chosen.renderable = common["renderable"]
-        chosen.priority = common["priority"]
-        chosen.metadata.update(common["metadata"])
+        chosen = next((n for n in nodes if n.name == common.name), nodes[0])
+        common.apply_to(chosen)
         chosen.material_index = int(record.get("material_index", 0))
         return chosen
 
@@ -168,7 +200,9 @@ def _node_from_dict(
             if strict:
                 raise MissingAssetError(msg)
             logger.warning("%s -- creating an empty node", msg)
-            return VolumeNode(**common)
+            empty_volume = VolumeNode(name=common.name)
+            common.apply_to(empty_volume)
+            return empty_volume
 
         from xraysim.geometry.hu_map import hu_maps
         from xraysim.geometry.volume_io import VolumeImportOptions, load_volume
@@ -180,32 +214,33 @@ def _node_from_dict(
         node, _raw = load_volume(
             path,
             VolumeImportOptions(hu_map=hu_map),
-            name=common["name"],
+            name=common.name,
             material_indices=indices,
         )
-        node.node_id = common["node_id"]
-        node.transform = transform
-        node.visible = common["visible"]
-        node.renderable = common["renderable"]
-        node.priority = common["priority"]
-        node.metadata.update(common["metadata"])
+        common.apply_to(node)
         return node
 
     if kind == "source":
         from xraysim.source.source import XRaySource
 
         payload = record.get("source")
-        return SourceNode(
-            **common, source=XRaySource.from_dict(payload) if payload else XRaySource()
+        source_node = SourceNode(
+            name=common.name,
+            source=XRaySource.from_dict(payload) if payload else XRaySource()
         )
+        common.apply_to(source_node)
+        return source_node
 
     if kind == "detector":
         from xraysim.detector.detector import Detector
 
         payload = record.get("detector")
-        return DetectorNode(
-            **common, detector=Detector.from_dict(payload) if payload else Detector()
+        detector_node = DetectorNode(
+            name=common.name,
+            detector=Detector.from_dict(payload) if payload else Detector()
         )
+        common.apply_to(detector_node)
+        return detector_node
 
     logger.warning("unknown node kind %r; skipping", kind)
     return None

@@ -251,14 +251,18 @@ class WarpBackend:
 
         n_meshes = len(meshes)
         if n_meshes:
-            d_mesh_ids = wp.array(
+            d_mesh_ids: Any = wp.array(
                 np.asarray(mesh_ids, dtype=np.uint64), dtype=wp.uint64, device=dev
             )
-            d_inv = wp.array(np.stack(inv_xforms), dtype=wp.mat44, device=dev)
-            d_mat = wp.array(np.asarray(materials, dtype=np.int32), dtype=wp.int32, device=dev)
-            d_pri = wp.array(np.asarray(priorities, dtype=np.int32), dtype=wp.int32, device=dev)
-            d_den = wp.array(np.asarray(densities, dtype=np.float32), dtype=wp.float32, device=dev)
-            d_wt = wp.array(np.asarray(watertight, dtype=np.int32), dtype=wp.int32, device=dev)
+            d_inv: Any = wp.array(np.stack(inv_xforms), dtype=wp.mat44, device=dev)
+            d_mat: Any = wp.array(np.asarray(materials, dtype=np.int32), dtype=wp.int32, device=dev)
+            d_pri: Any = wp.array(
+                np.asarray(priorities, dtype=np.int32), dtype=wp.int32, device=dev
+            )
+            d_den: Any = wp.array(
+                np.asarray(densities, dtype=np.float32), dtype=wp.float32, device=dev
+            )
+            d_wt: Any = wp.array(np.asarray(watertight, dtype=np.int32), dtype=wp.int32, device=dev)
         else:
             # Warp requires non-null arrays even when the loop bound is zero.
             d_mesh_ids = wp.zeros(1, dtype=wp.uint64, device=dev)
@@ -293,9 +297,9 @@ class WarpBackend:
             scratch["depth_first"].fill_(-1.0)
             scratch["object_id"].fill_(-1)
 
-            d_targets = wp.array(targets_all[start:stop], dtype=wp.vec3, device=dev)
+            d_targets: Any = wp.array(targets_all[start:stop], dtype=wp.vec3, device=dev)
             if per_ray_origin:
-                d_origins = wp.array(origins_all[start:stop], dtype=wp.vec3, device=dev)
+                d_origins: Any = wp.array(origins_all[start:stop], dtype=wp.vec3, device=dev)
             else:
                 d_origins = wp.array(origins_all[:1], dtype=wp.vec3, device=dev)
 

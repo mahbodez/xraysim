@@ -199,7 +199,10 @@ def apply_detector_response(
         added = np.asarray(scatter, dtype=np.float64) * t_s
         signal = signal + added
         # Scattered photons carry quanta too, and they are what destroys contrast.
-        quanta = quanta + added / max(float(np.mean(signal) / max(np.mean(quanta), 1e-30)), 1e-30)
+        mean_signal = float(np.mean(signal))
+        mean_quanta = float(np.mean(quanta))
+        signal_per_quantum = max(mean_signal / max(mean_quanta, 1e-30), 1e-30)
+        quanta = quanta + added / signal_per_quantum
         mean_spr = float(added.mean() / max(signal.mean(), 1e-30))
         stages.append(f"scatter(T_s={t_s:.3f}, mean_SPR={mean_spr:.3f})")
 

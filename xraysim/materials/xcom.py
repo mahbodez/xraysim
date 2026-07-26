@@ -121,20 +121,23 @@ class XComTable:
         """
         self._check_z(z)
         if energies_kev is None:
-            return self.mu_rho_grid[z].copy()
+            row: NDArray[np.float64] = self.mu_rho_grid[z].copy()
+            return row
         e = np.atleast_1d(np.asarray(energies_kev, dtype=np.float64))
         if not exact and e.shape == self.energy_grid_kev.shape and np.array_equal(
             e, self.energy_grid_kev
         ):
-            return self.mu_rho_grid[z].copy()
+            grid_row: NDArray[np.float64] = self.mu_rho_grid[z].copy()
+            return grid_row
         if exact:
             en, mu, seg = self.nodes(z)
             return _interp_segmented(e, en, mu, seg)
         # Log-log interpolation on the 1 keV grid. The grid already has edges resolved to
         # the nearest bin, so no segment logic is needed here.
-        return np.exp(
+        result: NDArray[np.float64] = np.exp(
             np.interp(np.log(e), np.log(self.energy_grid_kev), np.log(self.mu_rho_grid[z]))
         )
+        return result
 
     def mu_en_over_rho(
         self, z: int, energies_kev: NDArray[np.float64] | None = None
@@ -146,11 +149,13 @@ class XComTable:
         """
         self._check_z(z)
         if energies_kev is None:
-            return self.mu_en_rho_grid[z].copy()
+            en_row: NDArray[np.float64] = self.mu_en_rho_grid[z].copy()
+            return en_row
         e = np.atleast_1d(np.asarray(energies_kev, dtype=np.float64))
-        return np.exp(
+        result: NDArray[np.float64] = np.exp(
             np.interp(np.log(e), np.log(self.energy_grid_kev), np.log(self.mu_en_rho_grid[z]))
         )
+        return result
 
     # ------------------------------------------------------------------ symbols
     def z_of(self, symbol: str) -> int:

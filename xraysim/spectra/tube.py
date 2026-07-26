@@ -173,10 +173,14 @@ class SpectrumTable:
         hi = int(np.ceil(kvp))
         i_lo = int(np.searchsorted(self.kvp_grid, lo))
         if lo == hi:
-            return self.fluence[i_lo].copy()
+            row: NDArray[np.float64] = self.fluence[i_lo].copy()
+            return row
         i_hi = int(np.searchsorted(self.kvp_grid, hi))
         t = kvp - lo
-        return (1.0 - t) * self.fluence[i_lo] + t * self.fluence[i_hi]
+        blended: NDArray[np.float64] = (
+            (1.0 - t) * self.fluence[i_lo] + t * self.fluence[i_hi]
+        )
+        return blended
 
     def reference_hvl(self, kvp: float) -> tuple[float, float]:
         """SpekPy's HVL1/HVL2 [mm Al] at ``kvp`` for the reference 2.5 mm Al filtration.

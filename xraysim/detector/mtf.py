@@ -84,7 +84,7 @@ class MTFModel:
             self._measured = (data[:, 0].astype(np.float64), data[:, 1].astype(np.float64))
         return self._measured
 
-    def scintillator_mtf(self, f_lp_mm: NDArray[np.float64]) -> NDArray[np.float64]:
+    def scintillator_mtf(self, f_lp_mm: NDArray[np.floating[Any]]) -> NDArray[np.float64]:
         """``1 / (1 + (f/f0)^n)``, or the measured curve if one is configured."""
         f = np.abs(np.asarray(f_lp_mm, dtype=np.float64))
         if self.measured_csv:
@@ -92,7 +92,9 @@ class MTFModel:
             return np.interp(f, fm, mm, left=float(mm[0]), right=0.0)
         return 1.0 / (1.0 + (f / max(self.f0_lp_mm, 1e-9)) ** self.n)
 
-    def aperture_mtf(self, f_lp_mm: NDArray[np.float64], aperture_mm: float) -> NDArray[np.float64]:
+    def aperture_mtf(
+        self, f_lp_mm: NDArray[np.floating[Any]], aperture_mm: float
+    ) -> NDArray[np.float64]:
         r"""``|sinc(pi a f)|`` -- the finite pixel aperture (section 9.3, step 9).
 
         ``numpy.sinc`` is the normalised sinc ``sin(pi x)/(pi x)``, so the argument is
@@ -101,7 +103,7 @@ class MTFModel:
         return np.abs(np.sinc(aperture_mm * np.asarray(f_lp_mm, dtype=np.float64)))
 
     def total_mtf(
-        self, f_lp_mm: NDArray[np.float64], pitch_mm: float, fill_factor: float
+        self, f_lp_mm: NDArray[np.floating[Any]], pitch_mm: float, fill_factor: float
     ) -> NDArray[np.float64]:
         """Full MTF including the aperture term."""
         scint = self.scintillator_mtf(f_lp_mm)

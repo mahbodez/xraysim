@@ -97,7 +97,7 @@ class ProgressiveRenderer:
         self._generation = 0
         self._last_interaction = 0.0
         self.last_result: RenderResult | None = None
-        self.stats: dict[str, float] = {}
+        self.stats: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -217,7 +217,7 @@ class ProgressiveRenderer:
         self.stats = {
             "last_seconds": elapsed,
             "last_fps": 1.0 / max(elapsed, 1e-9),
-            "last_quality": request.quality.value,  # type: ignore[dict-item]
+            "last_quality": request.quality.value,
         }
         if request.quality is RenderQuality.INTERACTIVE:
             self._last_interaction = time.perf_counter()

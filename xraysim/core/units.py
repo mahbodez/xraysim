@@ -24,7 +24,7 @@ like a different exposure) while being catastrophically wrong quantitatively.
 from __future__ import annotations
 
 import math
-from typing import TypeVar
+from typing import Any, TypeVar, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -87,7 +87,28 @@ GRAY_TO_MICROGRAY: float = 1.0e6
 FloatT = TypeVar("FloatT", float, NDArray[np.float64], NDArray[np.float32])
 
 
-def mass_thickness(rho_g_cm3: FloatT, length_mm: FloatT) -> FloatT:
+@overload
+def mass_thickness(rho_g_cm3: float, length_mm: float) -> float: ...
+
+
+@overload
+def mass_thickness(
+    rho_g_cm3: float | NDArray[np.floating[Any]],
+    length_mm: NDArray[np.floating[Any]],
+) -> NDArray[np.floating[Any]]: ...
+
+
+@overload
+def mass_thickness(
+    rho_g_cm3: NDArray[np.floating[Any]],
+    length_mm: float | NDArray[np.floating[Any]],
+) -> NDArray[np.floating[Any]]: ...
+
+
+def mass_thickness(
+    rho_g_cm3: float | NDArray[np.floating[Any]],
+    length_mm: float | NDArray[np.floating[Any]],
+) -> float | NDArray[np.floating[Any]]:
     r"""Convert a density and a geometric path length into mass thickness.
 
     .. math:: \lambda\;[\mathrm{g/cm^2}] = \rho\;[\mathrm{g/cm^3}]
@@ -108,7 +129,7 @@ def mass_thickness(rho_g_cm3: FloatT, length_mm: FloatT) -> FloatT:
     -------
     Mass thickness in g/cm^2.
     """
-    return rho_g_cm3 * length_mm / MM_PER_CM  # type: ignore[return-value]
+    return rho_g_cm3 * length_mm / MM_PER_CM
 
 
 def length_from_mass_thickness(lambda_g_cm2: FloatT, rho_g_cm3: FloatT) -> FloatT:

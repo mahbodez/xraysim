@@ -419,23 +419,25 @@ def _spectral_pass_warp(
     h, w = terms["shape_hw"]
     n_pix = terms["n_pix"]
 
-    d_lambda = wp.array(
+    d_lambda: Any = wp.array(
         np.ascontiguousarray(terms["lam_flat"], dtype=np.float32),
         dtype=wp.float32, device=device,
     )
-    d_mu = wp.array(terms["mu_active"].astype(np.float32), dtype=wp.float32, device=device)
-    d_fluence = wp.array(terms["fluence_active"].astype(np.float32), dtype=wp.float32,
+    d_mu: Any = wp.array(terms["mu_active"].astype(np.float32), dtype=wp.float32, device=device)
+    d_fluence: Any = wp.array(terms["fluence_active"].astype(np.float32), dtype=wp.float32,
                          device=device)
-    d_energies = wp.array(terms["e_active"].astype(np.float32), dtype=wp.float32, device=device)
-    d_eta = wp.array(terms["eta_active"].astype(np.float32), dtype=wp.float32, device=device)
-    d_cos_idx = wp.array(terms["cos_idx"].astype(np.int32), dtype=wp.int32, device=device)
-    d_geom = wp.array(terms["geom"].astype(np.float32), dtype=wp.float32, device=device)
+    d_energies: Any = wp.array(
+        terms["e_active"].astype(np.float32), dtype=wp.float32, device=device
+    )
+    d_eta: Any = wp.array(terms["eta_active"].astype(np.float32), dtype=wp.float32, device=device)
+    d_cos_idx: Any = wp.array(terms["cos_idx"].astype(np.int32), dtype=wp.int32, device=device)
+    d_geom: Any = wp.array(terms["geom"].astype(np.float32), dtype=wp.float32, device=device)
 
     use_heel = 1 if terms["heel_active"] is not None else 0
     if use_heel:
-        d_heel = wp.array(terms["heel_active"].astype(np.float32), dtype=wp.float32,
+        d_heel: Any = wp.array(terms["heel_active"].astype(np.float32), dtype=wp.float32,
                           device=device)
-        d_heel_idx = wp.array(terms["heel_index"].astype(np.int32), dtype=wp.int32,
+        d_heel_idx: Any = wp.array(terms["heel_index"].astype(np.int32), dtype=wp.int32,
                               device=device)
     else:
         d_heel = wp.zeros((1, 1), dtype=wp.float32, device=device)
@@ -463,7 +465,8 @@ def _spectral_pass_warp(
     wp.synchronize_device(device)
 
     def grab(name: str) -> NDArray[np.float64]:
-        return outputs[name].numpy().astype(np.float64).reshape(h, w)
+        values: NDArray[np.float64] = outputs[name].numpy().astype(np.float64).reshape(h, w)
+        return values
 
     return SpectralResult(
         signal=grab("signal"),

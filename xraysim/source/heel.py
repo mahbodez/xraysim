@@ -29,6 +29,7 @@ from numpy.typing import NDArray
 
 from xraysim.core.logging_config import get_logger
 from xraysim.core.units import ENERGY_GRID_KEV, mass_thickness
+from xraysim.materials.material import Material
 from xraysim.materials.presets import get_preset
 
 __all__ = ["heel_angles_for_detector", "heel_transmission", "solve_t_f"]
@@ -76,7 +77,7 @@ def heel_transmission(
     energies = ENERGY_GRID_KEV if energies_kev is None else np.asarray(energies_kev, np.float64)
     theta = np.atleast_1d(np.asarray(theta_rad, dtype=np.float64))
 
-    anode = get_preset(anode_material)
+    anode: Material = get_preset(anode_material)
     from xraysim.materials.xcom import mu_over_rho_compound
 
     mu_rho = mu_over_rho_compound(anode.composition, energies)  # (n_E,)
@@ -86,7 +87,7 @@ def heel_transmission(
     extra_mm = d_theta - d_zero  # relative to the central ray
 
     # lambda = rho * L / 10, via the one blessed conversion helper.
-    lam = mass_thickness(anode.density, extra_mm)  # (n_theta,)
+    lam = mass_thickness(float(anode.density), extra_mm)  # (n_theta,)
     return np.exp(-lam[:, None] * mu_rho[None, :])
 
 

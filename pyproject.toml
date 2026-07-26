@@ -71,6 +71,8 @@ ignore = [
 "xraysim/render/pass_geometry.py" = ["N812"]
 "xraysim/render/pass_spectral.py" = ["N812"]
 "xraysim/render/backend.py" = ["N818"]
+# FastAPI's dependency-injection defaults are function calls by design.
+"xraysim/api/rest.py" = ["B008"]
 # Warp's DSL needs explicit int()/float() to declare a *mutable* kernel local;
 # a bare literal becomes a compile-time constant and fails to compile in a loop.
 "xraysim/render/kernels_warp.py" = ["RUF046", "UP018"]

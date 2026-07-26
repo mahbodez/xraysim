@@ -312,11 +312,11 @@ class SetAttributeCommand:
     def _resolve(self, scene: Scene) -> Any:
         """Find the object the attribute lives on."""
         if self.target == "source":
-            node = scene.source_node
-            return node.source if node else None
+            source_node = scene.source_node
+            return source_node.source if source_node else None
         if self.target == "detector":
-            node = scene.detector_node
-            return node.detector if node else None
+            detector_node = scene.detector_node
+            return detector_node.detector if detector_node else None
         return scene[self.target]
 
     def do(self, scene: Scene) -> None:

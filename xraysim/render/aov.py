@@ -20,7 +20,7 @@ AOV                dtype                             purpose
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -92,9 +92,10 @@ class AOVSet:
                 raise KeyError("object_mask was not requested for this render")
             return self.object_mask
         try:
-            return getattr(self, key)  # type: ignore[no-any-return]
+            value = getattr(self, key)
         except AttributeError as exc:
             raise KeyError(f"unknown AOV {key!r}; available: {', '.join(AOV_NAMES)}") from exc
+        return cast("NDArray[Any]", value)
 
     def __contains__(self, key: str) -> bool:
         try:
@@ -114,7 +115,7 @@ class AOVSet:
 
     def total_mass_thickness(self) -> NDArray[np.float32]:
         """Sum over materials [g/cm^2]. A QA quantity, never used for attenuation."""
-        return self.lambda_.sum(axis=2)
+        return cast("NDArray[np.float32]", self.lambda_.sum(axis=2))
 
     def summary(self) -> dict[str, Any]:
         """Compact statistics for logging and the sidecar."""

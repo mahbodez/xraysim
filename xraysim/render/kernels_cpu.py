@@ -16,7 +16,8 @@ the readable one.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -191,7 +192,10 @@ class NumpyBackend:
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
-    def _make_intersector(node: object):  # type: ignore[no-untyped-def]
+    def _make_intersector(
+        node: Any,
+    ) -> Callable[[NDArray[np.float64], NDArray[np.float64], float],
+                 tuple[NDArray[np.float64], NDArray[np.int64]]]:
         """Build a per-mesh all-hits ray intersector using trimesh's BVH."""
         import trimesh
 
@@ -225,13 +229,13 @@ class NumpyBackend:
 
     @staticmethod
     def _march_volume(
-        vnode,  # type: ignore[no-untyped-def]
+        vnode: Any,
         origin: NDArray[np.float64],
         direction: NDArray[np.float64],
         total: float,
         lam_row: NDArray[np.float64],
         hits: list[tuple[float, int, int]],
-        mesh_data: list,  # type: ignore[type-arg]
+        mesh_data: list[Any],
         seed: int,
         ray_index: int,
     ) -> tuple[float, float, float, float]:
