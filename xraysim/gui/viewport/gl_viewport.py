@@ -189,6 +189,10 @@ class GLViewport(QOpenGLWidget):
         self._last_pos = QtCore.QPointF()
         self._navigation: str | None = None
         self._drop_target_id: str | None = None
+        self._pick_cycle_ids: tuple[str, ...] = ()
+        self._pick_cycle_index = -1
+        self._pick_cycle_pos: QtCore.QPointF | None = None
+        self._pick_cycle_shading = self.shading
 
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
@@ -717,7 +721,7 @@ class GLViewport(QOpenGLWidget):
                     self.update()
                     return
             if not self.lock_selection:
-                self._select(self._pick_id(event.position()))
+                self._select(self._pick_next_id(event.position()))
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -977,21 +981,21 @@ class GLViewport(QOpenGLWidget):
         self.selectionChanged.emit(node_id or "")
         self.update()
 
-    def _pick_id(self, pos: QtCore.QPointF) -> str | None:
-        """The node under the cursor, or ``None``.
+    def _pick_ids(self, pos: QtCore.QPointF) -> list[str]:
+        """All nodes under the cursor, ordered nearest -> farthest.
 
         In X-ray mode this reads the ``object_id`` AOV, which is exact. Otherwise it is
         a CPU ray-AABB test against world bounds: fast, dependency-free and precise
         enough for selection in a preview.
         """
         if self.shading is ShadingMode.XRAY:
-            return self._pick_xray(pos)
+            node_id = self._pick_xray(pos)
+            return [node_id] if node_id else []
 
         aspect = self.width() / max(self.height(), 1)
         origin, direction = self.camera.ray_through_ndc(self._ndc(pos), aspect)
 
-        best_id: str | None = None
-        best_t = np.inf
+        hits: list[tuple[float, str]] = []
         for node in self.scene:
             if not node.visible:
                 continue
@@ -1001,10 +1005,44 @@ class GLViewport(QOpenGLWidget):
                 t1 = (hi - origin) / direction
             t_lo = np.nanmax(np.minimum(t0, t1))
             t_hi = np.nanmin(np.maximum(t0, t1))
-            if t_hi >= max(t_lo, 0.0) and t_lo < best_t:
-                best_t = t_lo
-                best_id = node.node_id
-        return best_id
+            if t_hi >= max(t_lo, 0.0):
+                hits.append((float(t_lo), node.node_id))
+        hits.sort(key=lambda item: item[0])
+        return [node_id for _, node_id in hits]
+
+    def _pick_next_id(self, pos: QtCore.QPointF) -> str | None:
+        """Cycle selection through all ray hits on repeated clicks.
+
+        A single click picks the nearest hit. Repeated clicks at (roughly) the same pixel
+        walk farther along that same mouse ray, wrapping back to the nearest hit.
+        """
+        hits = tuple(self._pick_ids(pos))
+        if not hits:
+            self._pick_cycle_ids = ()
+            self._pick_cycle_index = -1
+            self._pick_cycle_pos = None
+            return None
+        same_pos = (
+            self._pick_cycle_pos is not None
+            and (pos - self._pick_cycle_pos).manhattanLength() <= 3.0
+        )
+        if (
+            same_pos
+            and hits == self._pick_cycle_ids
+            and self.shading is self._pick_cycle_shading
+        ):
+            self._pick_cycle_index = (self._pick_cycle_index + 1) % len(hits)
+        else:
+            self._pick_cycle_ids = hits
+            self._pick_cycle_index = 0
+            self._pick_cycle_pos = QtCore.QPointF(pos)
+            self._pick_cycle_shading = self.shading
+        return hits[self._pick_cycle_index]
+
+    def _pick_id(self, pos: QtCore.QPointF) -> str | None:
+        """The nearest node under the cursor, or ``None``."""
+        hits = self._pick_ids(pos)
+        return hits[0] if hits else None
 
     def _pick_xray(self, pos: QtCore.QPointF) -> str | None:
         """Selection in ActiveShade mode, from the ``object_id`` AOV (section 10.5)."""

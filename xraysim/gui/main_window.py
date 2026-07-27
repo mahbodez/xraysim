@@ -132,36 +132,51 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ layout
     def _build_docks(self) -> None:
         """Create the dockable panels."""
+        expanding = QtWidgets.QSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
+
         right = QtWidgets.QDockWidget("Command Panel", self)
+        self.command_panel.setSizePolicy(expanding)
         right.setWidget(self.command_panel)
         right.setMinimumWidth(330)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, right)
         self.dock_command = right
 
         explorer = QtWidgets.QDockWidget("Scene Explorer", self)
+        self.scene_explorer.setSizePolicy(expanding)
         explorer.setWidget(self.scene_explorer)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, explorer)
         self.dock_explorer = explorer
 
         materials = QtWidgets.QDockWidget("Material Editor", self)
+        self.material_editor.setSizePolicy(expanding)
         materials.setWidget(self.material_editor)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, materials)
         self.dock_materials = materials
 
         render = QtWidgets.QDockWidget("X-ray Render View", self)
+        self.render_view.setSizePolicy(expanding)
         render.setWidget(self.render_view)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, render)
         self.dock_render = render
 
         health = QtWidgets.QDockWidget("Mesh Health", self)
+        self.mesh_health.setSizePolicy(expanding)
         health.setWidget(self.mesh_health)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, health)
         self.dock_health = health
 
         log = QtWidgets.QDockWidget("Log", self)
+        self.log_panel.setSizePolicy(expanding)
         log.setWidget(self.log_panel)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, log)
         self.dock_log = log
+
+        for dock in (
+            right, explorer, materials, render, health, log,
+        ):
+            dock.setSizePolicy(expanding)
 
         self.tabifyDockWidget(health, log)
         self.tabifyDockWidget(render, health)

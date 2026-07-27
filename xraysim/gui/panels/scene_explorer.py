@@ -112,6 +112,9 @@ class SceneExplorer(QtWidgets.QWidget):
         self.scene = scene
         self.stack = stack
         self._updating = False
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -135,7 +138,11 @@ class SceneExplorer(QtWidgets.QWidget):
         self.tree.materialDropped.connect(self.materialDropped)
         self.tree.deleteRequested.connect(self.deleteRequested)
         self.tree.renameRequested.connect(self.renameRequested)
-        layout.addWidget(self.tree)
+        layout.addWidget(self.tree, 1)
+        self.tree.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
+        self.tree.header().setStretchLastSection(True)
 
         self.summary = QtWidgets.QLabel()
         self.summary.setStyleSheet("color: #9a9a9a;")

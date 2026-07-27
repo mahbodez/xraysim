@@ -93,6 +93,9 @@ class MaterialEditor(QtWidgets.QWidget):
         self.scene = scene
         self.stack = stack
         self._updating = False
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -108,9 +111,12 @@ class MaterialEditor(QtWidgets.QWidget):
         layout.addLayout(top)
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        splitter.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
 
         self.list = MaterialList()
-        self.list.setMaximumHeight(120)
+        self.list.setMaximumHeight(160)
         self.list.currentRowChanged.connect(self._on_list_row)
         splitter.addWidget(self.list)
 
@@ -162,7 +168,7 @@ class MaterialEditor(QtWidgets.QWidget):
 
         splitter.addWidget(lower)
         splitter.setSizes([110, 300, 240])
-        layout.addWidget(splitter)
+        layout.addWidget(splitter, 1)
 
         self.refresh()
 

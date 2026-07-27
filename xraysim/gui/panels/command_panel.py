@@ -15,7 +15,7 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from xraysim.core.commands import (
     SetAttributeCommand,
@@ -34,25 +34,68 @@ if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.scene import Scene
 
 
-class Rollout(QtWidgets.QGroupBox):
+class Rollout(QtWidgets.QWidget):
     """A collapsible titled section, in the Max rollout idiom."""
 
-    def __init__(self, title: str, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(title, parent)
-        self.setCheckable(True)
-        self.setChecked(True)
-        self.body = QtWidgets.QFormLayout(self)
-        self.body.setContentsMargins(8, 6, 8, 6)
-        self.body.setSpacing(4)
-        self.toggled.connect(self._toggle)
+    toggled = QtCore.Signal(bool)
 
-    def _toggle(self, on: bool) -> None:
+    def __init__(self, title: str, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._toggle = QtWidgets.QCheckBox(title)
+        self._toggle.setChecked(True)
+        title_font = self._toggle.font()
+        title_font.setBold(True)
+        self._toggle.setFont(title_font)
+        root.addWidget(self._toggle)
+
+        self._content = QtWidgets.QWidget()
+        self._content.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        content_layout = QtWidgets.QVBoxLayout(self._content)
+        content_layout.setContentsMargins(8, 4, 8, 8)
+        content_layout.setSpacing(4)
+        self.body = QtWidgets.QFormLayout()
+        self.body.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
+        content_layout.addLayout(self.body)
+        self._sections: list[QtWidgets.QWidget] = []
+        root.addWidget(self._content)
+
+        self._toggle.toggled.connect(self._on_toggle)
+        self._toggle.toggled.connect(self.toggled.emit)
+
+    def setCheckable(self, checkable: bool) -> None:
+        """Match :class:`QGroupBox` so existing rollout code keeps working."""
+        self._toggle.setVisible(checkable)
+
+    def setChecked(self, checked: bool) -> None:
+        self._toggle.setChecked(checked)
+
+    def isChecked(self) -> bool:
+        return self._toggle.isChecked()
+
+    def add_section(self, widget: QtWidgets.QWidget) -> None:
+        """Add a widget that should span the full rollout width."""
+        widget.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        layout = self._content.layout()
+        assert isinstance(layout, QtWidgets.QVBoxLayout)
+        layout.addWidget(widget)
+        self._sections.append(widget)
+
+    def _on_toggle(self, on: bool) -> None:
         """Collapse or expand the rollout body."""
-        for i in range(self.body.count()):
-            item = self.body.itemAt(i)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                widget.setVisible(on)
+        self._content.setVisible(on)
 
 
 def _stepper_width(box: QtWidgets.QAbstractSpinBox) -> int:
@@ -98,13 +141,30 @@ def _spin(
     box.setDecimals(decimals)
     box.setKeyboardTracking(False)
     box.setAccelerated(True)
+    # Keep enough editable width so the value never sits under the buttons.
     box.setMinimumWidth(
-        _stepper_width(box) + box.fontMetrics().horizontalAdvance("-1000.00")
+        _stepper_width(box) + box.fontMetrics().horizontalAdvance("-100000.00")
     )
     box.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
     )
     return box
+
+
+def _scroll_page(inner: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+    """A tab page that grows with its dock and scrolls vertically when needed."""
+    page = QtWidgets.QScrollArea()
+    page.setWidgetResizable(True)
+    page.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    page.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    page.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+    )
+    inner.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred
+    )
+    page.setWidget(inner)
+    return page
 
 
 class CommandPanel(QtWidgets.QTabWidget):
@@ -133,6 +193,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         """
 
         self.setTabPosition(QtWidgets.QTabWidget.TabPosition.North)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
         self.addTab(self._build_create(), "Create")
         self.addTab(self._build_modify(), "Modify")
         self.addTab(self._build_display(), "Display")
@@ -147,11 +210,10 @@ class CommandPanel(QtWidgets.QTabWidget):
         :data:`~xraysim.geometry.primitives.PRIMITIVES`, so a new primitive appears here
         complete with its own dimensions without any widget code.
         """
-        page = QtWidgets.QScrollArea()
-        page.setWidgetResizable(True)
         inner = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(inner)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
         types = Rollout("Object Type")
         grid_host = QtWidgets.QWidget()
@@ -167,7 +229,7 @@ class CommandPanel(QtWidgets.QTabWidget):
             button.clicked.connect(lambda _=False, k=key: self._select_primitive(k))
             grid.addWidget(button, i // 2, i % 2)
             self._type_buttons[key] = button
-        types.body.addRow(grid_host)
+        types.add_section(grid_host)
         layout.addWidget(types)
 
         self.create_rollout = Rollout("Parameters")
@@ -175,8 +237,11 @@ class CommandPanel(QtWidgets.QTabWidget):
         self._param_form = QtWidgets.QFormLayout(self._param_host)
         self._param_form.setContentsMargins(0, 0, 0, 0)
         self._param_form.setSpacing(4)
+        self._param_form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
         self._param_widgets: dict[str, QtWidgets.QAbstractSpinBox] = {}
-        self.create_rollout.body.addRow(self._param_host)
+        self.create_rollout.add_section(self._param_host)
 
         self.create_name = QtWidgets.QLineEdit()
         self.create_name.setPlaceholderText("(automatic)")
@@ -202,7 +267,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(assets)
 
         layout.addStretch(1)
-        page.setWidget(inner)
+        page = _scroll_page(inner)
         self._select_primitive("box")
         return page
 
@@ -285,11 +350,10 @@ class CommandPanel(QtWidgets.QTabWidget):
     # ------------------------------------------------------------------ Modify
     def _build_modify(self) -> QtWidgets.QWidget:
         """The property stack (section 1.1)."""
-        page = QtWidgets.QScrollArea()
-        page.setWidgetResizable(True)
         inner = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(inner)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
         self.name_label = QtWidgets.QLabel("(no selection)")
         self.name_label.setStyleSheet("font-weight: bold; padding: 4px;")
@@ -312,10 +376,14 @@ class CommandPanel(QtWidgets.QTabWidget):
         # A grid rather than three independent rows: X, Y and Z line up in columns of
         # equal width, and the whole block scales with the panel instead of overflowing it.
         grid_host = QtWidgets.QWidget()
+        grid_host.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred
+        )
         grid = QtWidgets.QGridLayout(grid_host)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(4)
         grid.setVerticalSpacing(3)
+        grid.setColumnStretch(0, 0)
         for column, axis in enumerate("XYZ"):
             heading = QtWidgets.QLabel(axis)
             heading.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -336,7 +404,7 @@ class CommandPanel(QtWidgets.QTabWidget):
             for column, spin in enumerate(spins):
                 grid.addWidget(spin, row, column + 1)
                 spin.valueChanged.connect(self._apply_transform)
-        self.transform_rollout.body.addRow(grid_host)
+        self.transform_rollout.add_section(grid_host)
         layout.addWidget(self.transform_rollout)
 
         # --- Material assignment ---
@@ -382,15 +450,10 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(self.health_rollout)
 
         layout.addStretch(1)
-        page.setWidget(inner)
-        # A scroll area is happy to be narrower than its contents, and it only scrolls
-        # vertically here, so the right-hand edge -- the Z field and every stepper button
-        # -- would be quietly cut off. Claiming the width the contents actually need makes
-        # the dock refuse to be dragged that narrow instead.
-        page.setMinimumWidth(
-            inner.minimumSizeHint().width() + page.verticalScrollBar().sizeHint().width() + 8
+        inner.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
         )
-        return page
+        return inner
 
     # ------------------------------------------------------------------ Display
     def _build_display(self) -> QtWidgets.QWidget:
@@ -424,16 +487,18 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(snap)
 
         layout.addStretch(1)
+        page.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
         return page
 
     # ------------------------------------------------------------------ Render
     def _build_render(self) -> QtWidgets.QWidget:
         """Technique factors and render controls."""
-        page = QtWidgets.QScrollArea()
-        page.setWidgetResizable(True)
         inner = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(inner)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
         preset_rollout = Rollout("Technique Preset")
         self.preset_combo = QtWidgets.QComboBox()
@@ -498,8 +563,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(render_rollout)
 
         layout.addStretch(1)
-        page.setWidget(inner)
-        return page
+        return _scroll_page(inner)
 
     # ------------------------------------------------------------------ binding
     def _euler_for(self, node_id: str, rotation: np.ndarray) -> tuple[float, float, float]:

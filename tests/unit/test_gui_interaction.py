@@ -324,18 +324,27 @@ class TestTransformRollout:
         panel = window.command_panel
         window.create_primitive("box")
         qapp.processEvents()
-        page = panel.widget(1)
-        assert isinstance(page, QtWidgets.QScrollArea)
+        modify = panel.widget(1)
+        assert isinstance(modify, QtWidgets.QWidget)
+        assert not isinstance(modify, QtWidgets.QScrollArea)
 
         for spins in (panel.pos_spins, panel.rot_spins, panel.scale_spins):
             for axis, box in zip("XYZ", spins):
                 assert box.minimumWidth() > 0
-                # The field must be able to shrink to fit a narrow panel...
-                assert box.minimumWidth() < box.sizeHint().width() + 1
-                # ...and must never be asked to be narrower than its own buttons.
                 option = QtWidgets.QStyleOptionSpinBox()
                 option.initFrom(box)
                 option.rect = QtCore.QRect(0, 0, box.minimumWidth(), box.height())
+                edit_rect = box.style().subControlRect(
+                    QtWidgets.QStyle.ComplexControl.CC_SpinBox,
+                    option,
+                    QtWidgets.QStyle.SubControl.SC_SpinBoxEditField,
+                    box,
+                )
+                assert (
+                    edit_rect.width()
+                    >= box.fontMetrics().horizontalAdvance("0000.00")
+                ), f"{axis} edit field too narrow"
+                # ...and must never be asked to be narrower than its own buttons.
                 option.subControls = (
                     QtWidgets.QStyle.SubControl.SC_SpinBoxUp
                     | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
@@ -350,14 +359,26 @@ class TestTransformRollout:
                     assert rect.width() > 0 and rect.height() > 0, f"{axis} {name} button"
                     assert rect.right() <= box.minimumWidth(), f"{axis} {name} button"
 
-    def test_the_panel_asks_for_the_width_its_contents_need(
-        self, window: MainWindow
+    def test_transform_fields_grow_with_a_wider_dock(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
     ) -> None:
-        """So the dock clamps instead of cutting the right-hand column off."""
-        page = window.command_panel.widget(1)
-        assert isinstance(page, QtWidgets.QScrollArea)
-        contents = page.widget().minimumSizeHint().width()
-        assert page.minimumWidth() >= contents
+        """Spin boxes should keep filling the command panel as the dock is widened."""
+        window.create_primitive("box")
+        qapp.processEvents()
+        panel = window.command_panel
+        window.resizeDocks(
+            [window.dock_command], [400], QtCore.Qt.Orientation.Horizontal
+        )
+        for _ in range(6):
+            qapp.processEvents()
+        narrow = panel.pos_spins[0].width()
+        window.resizeDocks(
+            [window.dock_command], [760], QtCore.Qt.Orientation.Horizontal
+        )
+        for _ in range(6):
+            qapp.processEvents()
+        wide = panel.pos_spins[0].width()
+        assert wide > narrow + 40
 
     def test_stepper_clicks_change_the_value(
         self, window: MainWindow, qapp: QtWidgets.QApplication
@@ -405,6 +426,30 @@ class TestTransformRollout:
                     assert delta * sign > 0, f"{axis} {name} button did nothing"
                     box.setValue(before)
                     qapp.processEvents()
+
+
+class TestSelectionCycling:
+    def test_repeated_clicks_cycle_farther_hits(
+        self, window: MainWindow, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        viewport = window.viewport
+        pos = QtCore.QPointF(120.0, 120.0)
+        monkeypatch.setattr(viewport, "_pick_ids", lambda _pos: ["near", "mid", "far"])
+        assert viewport._pick_next_id(pos) == "near"
+        assert viewport._pick_next_id(pos) == "mid"
+        assert viewport._pick_next_id(pos) == "far"
+        assert viewport._pick_next_id(pos) == "near"
+
+    def test_cycle_resets_when_mouse_moves(
+        self, window: MainWindow, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        viewport = window.viewport
+        monkeypatch.setattr(
+            viewport, "_pick_ids", lambda pos: ["a", "b"] if pos.x() < 130.0 else ["x", "y"]
+        )
+        assert viewport._pick_next_id(QtCore.QPointF(120.0, 120.0)) == "a"
+        assert viewport._pick_next_id(QtCore.QPointF(120.0, 120.0)) == "b"
+        assert viewport._pick_next_id(QtCore.QPointF(170.0, 120.0)) == "x"
 
 
 class TestActiveShadeFraming:

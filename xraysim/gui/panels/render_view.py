@@ -21,6 +21,9 @@ class RenderView(QtWidgets.QWidget):
         super().__init__(parent)
         self._result: Any = None
         self._data: np.ndarray | None = None
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -143,7 +146,10 @@ class MeshHealthPanel(QtWidgets.QWidget):
         )
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setAlternatingRowColors(True)
-        layout.addWidget(self.table)
+        self.table.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
+        layout.addWidget(self.table, 1)
 
         self.notes = QtWidgets.QPlainTextEdit()
         self.notes.setReadOnly(True)
