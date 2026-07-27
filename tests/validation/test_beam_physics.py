@@ -95,8 +95,11 @@ class TestV7BeamHardening:
                                 detector_size_mm=(20.0, 20.0))
             result = render(scene, ("intensity",), settings=exact_settings())
             results.append(float(result.spectral.mean_transmitted_energy_kev[4, 4]))
-        assert results[0] == pytest.approx(60.0, abs=1e-6)
-        assert results[1] == pytest.approx(60.0, abs=1e-6)
+        # The pass accumulates in float32, so "unchanged" can only be asserted to within
+        # a few ULP at 60 keV (1 ULP is 3.8e-6); a tighter bound is a rounding lottery.
+        tolerance = 4.0 * float(np.spacing(np.float32(60.0)))
+        assert results[0] == pytest.approx(60.0, abs=tolerance)
+        assert results[1] == pytest.approx(60.0, abs=tolerance)
 
     def test_hardening_is_stronger_for_bone_than_water(self) -> None:
         """Photoelectric absorption is steeper in Z, so bone hardens the beam more."""

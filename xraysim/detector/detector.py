@@ -3,8 +3,9 @@
 The detector defines the ray bundle for the geometry pass and the response model for the
 spectral pass. Its local frame is:
 
-* local ``+X`` -> image column axis ``u``
-* local ``+Y`` -> image row axis ``v``
+* local ``+X`` -> image column axis ``u`` (column 0 at -u)
+* local ``+Y`` -> panel *up*; the image row axis runs the other way, so **row 0 is the
+  top of the image** and lies at +v (see :meth:`DetectorGeometry.pixel_axes_local`)
 * local ``+Z`` -> panel normal (conventionally pointing back toward the source)
 
 Pixel ``(row, col)`` centres are laid out symmetrically about the panel centre, so a
@@ -60,12 +61,33 @@ class DetectorGeometry:
         """Image shape as ``(height, width)`` = ``(n_rows, n_cols)``."""
         return (self.pixels[1], self.pixels[0])
 
-    def pixel_centers_local(self) -> NDArray[np.float64]:
-        """``(H, W, 3)`` pixel centres in the detector's local frame [mm]."""
-        nx, ny = self.pixels
-        du, dv = self.pitch_mm
+    def pixel_axes_local(
+        self, pixels: tuple[int, int] | None = None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Local ``(u, v)`` coordinates [mm] of the pixel centres along each axis.
+
+        ``pixels`` overrides the panel's own count, which is what a reduced-resolution
+        preview render needs; the physical size is unchanged, so the pitch grows.
+
+        **Row 0 is the top of the image.** The row index therefore runs along local *-Y*
+        while local +Y remains the panel's up direction -- the ordinary image convention,
+        where the row axis points down the picture. Building the lattice the other way
+        round renders every projection vertically mirrored, which is not obvious on a
+        chest but is an outright diagnostic error on a limb, and no downstream stage can
+        detect it.
+        """
+        nx, ny = pixels if pixels is not None else self.pixels
+        du = self.size_mm[0] / nx
+        dv = self.size_mm[1] / ny
         u = (np.arange(nx, dtype=np.float64) + 0.5 - 0.5 * nx) * du
-        v = (np.arange(ny, dtype=np.float64) + 0.5 - 0.5 * ny) * dv
+        v = (0.5 * ny - 0.5 - np.arange(ny, dtype=np.float64)) * dv
+        return u, v
+
+    def pixel_centers_local(
+        self, pixels: tuple[int, int] | None = None
+    ) -> NDArray[np.float64]:
+        """``(H, W, 3)`` pixel centres in the detector's local frame [mm]."""
+        u, v = self.pixel_axes_local(pixels)
         uu, vv = np.meshgrid(u, v, indexing="xy")
         return np.stack([uu, vv, np.zeros_like(uu)], axis=-1)
 

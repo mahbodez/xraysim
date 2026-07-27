@@ -83,6 +83,9 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
     selection-background-color: {COLORS["accent"]};
 }}
 QComboBox::drop-down {{ border: none; width: 16px; }}
+/* The spin-box steppers are deliberately left to the platform style: Qt's stylesheet
+   engine has no way to draw an arrow glyph without an image asset, and a half-styled
+   spin box loses its arrows altogether. */
 QHeaderView::section {{
     background: {COLORS["panel_dark"]};
     border: none;

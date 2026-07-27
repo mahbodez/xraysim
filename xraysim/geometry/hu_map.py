@@ -26,7 +26,7 @@ from numpy.typing import NDArray
 
 from xraysim.core.logging_config import get_logger, log_assumption
 
-__all__ = ["SCHNEIDER_DEFAULT", "HUMap", "HUSegment", "hu_maps"]
+__all__ = ["SCHNEIDER_DEFAULT", "HUMap", "HUSegment", "default_hu_map", "hu_maps"]
 
 logger = get_logger(__name__)
 
@@ -151,6 +151,10 @@ class HUMap:
         )
         return density.astype(np.float16), material
 
+    def copy(self) -> HUMap:
+        """An independent copy. Segments are frozen, so the list is the only shared state."""
+        return HUMap(name=self.name, segments=list(self.segments))
+
     def to_dict(self) -> dict[str, Any]:
         """JSON-friendly form, saved with the scene so imports stay reproducible."""
         return {"name": self.name, "segments": [s.to_dict() for s in self.segments]}
@@ -201,3 +205,12 @@ hu_maps: dict[str, HUMap] = {
     "water_only": WATER_ONLY,
 }
 """Registry of named HU maps, exposed to the API as ``xs.hu_maps``."""
+
+
+def default_hu_map() -> HUMap:
+    """A fresh copy of the Schneider default.
+
+    An import-options default must not hand out the shared module-level map: an HU map is
+    editable, and one edited import would silently change the default for every later one.
+    """
+    return SCHNEIDER_DEFAULT.copy()

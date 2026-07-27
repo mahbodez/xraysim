@@ -17,7 +17,7 @@ caught by looking at the output. Every import states the convention it assumed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ from numpy.typing import NDArray
 
 from xraysim.core.logging_config import get_logger, log_assumption
 from xraysim.core.nodes import VolumeNode
-from xraysim.geometry.hu_map import SCHNEIDER_DEFAULT, HUMap
+from xraysim.geometry.hu_map import HUMap, default_hu_map
 
 __all__ = [
     "ImportedVolume",
@@ -46,7 +46,7 @@ DIRECTION_IDENTITY_TOL = 1e-4
 class VolumeImportOptions:
     """Import-time behaviour switches."""
 
-    hu_map: HUMap = SCHNEIDER_DEFAULT
+    hu_map: HUMap = field(default_factory=default_hu_map)
     resample_if_oblique: bool = True
     target_convention: str = "LPS"
     """DICOM's native convention. NIfTI is natively RAS and is converted, with a log."""
@@ -78,6 +78,12 @@ class ImportedVolume:
 def _describe_direction(direction: NDArray[np.float64]) -> str:
     """Human-readable summary of a 3x3 direction matrix."""
     return " ".join(f"{v:+.3f}" for v in np.asarray(direction).ravel())
+
+
+def _default_name(path: Path) -> str:
+    """Node name from a filename, without the double suffix of ``.nii.gz``."""
+    name = path.name if path.is_dir() else path.stem
+    return name[:-4] if name.lower().endswith(".nii") else name
 
 
 def load_dicom_series(
@@ -261,7 +267,7 @@ def load_volume(
     density, material = opts.hu_map.apply(raw.hu, material_indices)
 
     node = VolumeNode(
-        name=name or p.stem,
+        name=name or _default_name(p),
         density=density,
         material=material,
         spacing_mm=raw.spacing_mm,

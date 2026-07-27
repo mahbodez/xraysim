@@ -446,6 +446,61 @@ class TestOverflowIsReported:
         assert aovs.overflow_count > 0, "overflow was not flagged"
 
 
+class TestImageOrientation:
+    """Row 0 of a rendered image is the top of the picture, on every projection."""
+
+    @staticmethod
+    def _scene_with_superior_marker(view: str) -> tuple[object, np.ndarray]:
+        """A dense marker 60 mm superior (+Z) and 40 mm to the patient's left (+X)."""
+        scene = make_bench_scene(
+            materials=["Water", "Titanium"], pixels=(48, 48),
+            detector_size_mm=(200.0, 200.0), sid=1000.0, sod=500.0, view=view,
+            mono_kev=60.0,
+        )
+        block = trimesh.creation.box(extents=[30.0, 30.0, 30.0])
+        node = make_mesh_node(block, "marker", 1, priority=10)
+        node.transform.translation = np.array([40.0, 0.0, 60.0])
+        scene.add_node(node)
+        return scene, node.transform.translation
+
+    @pytest.mark.parametrize("view", ["PA", "AP", "LATERAL"])
+    def test_a_superior_marker_lands_in_the_upper_rows(self, view: str) -> None:
+        """The head end of the patient must image at the top, not the bottom.
+
+        The detector's local +Y is the panel's up direction, so the image row axis has to
+        run the *other* way. Getting that backwards mirrors every projection vertically --
+        an error a viewer can only catch on an asymmetric subject, and a serious one.
+        """
+        scene, _ = self._scene_with_superior_marker(view)
+        image = np.asarray(
+            render(scene, ("intensity",), settings=exact_settings()).intensity_raw
+        )
+        row, _ = np.unravel_index(int(np.argmin(image)), image.shape)
+        assert row < image.shape[0] // 2, (
+            f"{view}: marker 60 mm superior imaged at row {row} of {image.shape[0]} "
+            "-- the image is upside down"
+        )
+
+    def test_pixel_rows_run_down_the_panel(self) -> None:
+        """The lattice itself: row 0 sits at the largest local v."""
+        scene = make_bench_scene(pixels=(8, 6))
+        det = scene.detector_node
+        assert det is not None and det.detector is not None
+        _, v = det.detector.geometry.pixel_axes_local()
+        assert v[0] > v[-1]
+        np.testing.assert_allclose(v, -v[::-1], atol=1e-12)  # symmetric about the centre
+
+    def test_reduced_resolution_keeps_the_same_orientation(self) -> None:
+        """A preview render must not flip relative to the full-resolution one."""
+        scene = make_bench_scene(pixels=(16, 16), detector_size_mm=(100.0, 100.0))
+        det = scene.detector_node
+        assert det is not None and det.detector is not None
+        _, full = det.detector.geometry.pixel_axes_local()
+        _, half = det.detector.geometry.pixel_axes_local((8, 8))
+        assert full[0] > 0 and half[0] > 0
+        assert full[-1] < 0 and half[-1] < 0
+
+
 class TestExactSettingsAreUsable:
     """Guard: the analytic bench really does disable every non-ideality."""
 

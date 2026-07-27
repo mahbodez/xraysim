@@ -133,6 +133,13 @@ in progress, and one drag becomes one undo step. In ActiveShade the render is le
 to the detector's physical aspect ratio rather than stretched to the viewport, and clicks
 select through the `object_id` AOV, so you pick the object the ray actually hit.
 
+Image row 0 is the top of the picture: the detector's local +Y is the panel's *up*
+direction, so the row axis runs the other way, and a superior structure images at the top on
+every projection. The Transform rollout keeps the Euler angles you typed — a half turn about
+Y still reads as a half turn about Y when you come back to the object, rather than as the
+equivalent-but-unrecognisable half turns about X and Z that a fresh decomposition can
+produce.
+
 Materials drag from the Material Editor list onto an object in either the viewport or the
 Scene Explorer; the drop target highlights as you pass over it. Editing a material, moving
 an object or dropping a new material re-renders ActiveShade continuously (at reduced

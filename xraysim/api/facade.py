@@ -212,9 +212,7 @@ def build_ray_bundle(
 
     du = det.geometry.size_mm[0] / nx
     dv = det.geometry.size_mm[1] / ny
-
-    u = (np.arange(nx, dtype=np.float64) + 0.5 - 0.5 * nx) * du
-    v = (np.arange(ny, dtype=np.float64) + 0.5 - 0.5 * ny) * dv
+    u, v = det.geometry.pixel_axes_local((nx, ny))
 
     if subsamples > 1:
         rng = np.random.default_rng(np.random.SeedSequence([seed, 0xA0F]))
@@ -268,10 +266,7 @@ def _geometry_terms(scene: Scene, shape_hw: tuple[int, int]) -> dict[str, Any]:
     nx, ny = w, h
     du = det.geometry.size_mm[0] / nx
     dv = det.geometry.size_mm[1] / ny
-    u = (np.arange(nx, dtype=np.float64) + 0.5 - 0.5 * nx) * du
-    v = (np.arange(ny, dtype=np.float64) + 0.5 - 0.5 * ny) * dv
-    uu, vv = np.meshgrid(u, v, indexing="xy")
-    local = np.stack([uu, vv, np.zeros_like(uu)], axis=-1)
+    local = det.geometry.pixel_centers_local((nx, ny))
     m = det_node.transform.matrix()
     pixel_world = local @ m[:3, :3].T + m[:3, 3]
 

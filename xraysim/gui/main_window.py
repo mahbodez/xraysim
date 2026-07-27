@@ -730,13 +730,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.on_scene_edited()
         self.viewport.zoom_extents(all_objects=True)
 
+    def _ask_volume_path(self) -> str:
+        """Ask for a NIfTI file or a DICOM directory, whichever the user has.
+
+        The two live behind one action because they produce the same node; asking which
+        kind first is what keeps a NIfTI import from starting with a folder picker the user
+        has to dismiss.
+        """
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Import volume")
+        box.setText("What are you importing?")
+        nifti = box.addButton("NIfTI file...", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        dicom = box.addButton(
+            "DICOM series folder...", QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.exec()
+
+        if box.clickedButton() is nifti:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Import NIfTI", "", "NIfTI (*.nii *.nii.gz);;All files (*)"
+            )
+            return path
+        if box.clickedButton() is dicom:
+            return QtWidgets.QFileDialog.getExistingDirectory(self, "Import DICOM series")
+        return ""
+
     def import_volume(self) -> None:
         """Import a CT volume (DICOM directory or NIfTI file)."""
-        path = QtWidgets.QFileDialog.getExistingDirectory(self, "Import DICOM series")
-        if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                self, "Import NIfTI", "", "NIfTI (*.nii *.nii.gz)"
-            )
+        path = self._ask_volume_path()
         if not path:
             return
         progress = QtWidgets.QProgressDialog("Importing volume...", "", 0, 0, self)
@@ -750,7 +772,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{node.orientation_convention} orientation (see Log)"
             )
         except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, "Import failed", str(exc))
+            logger.exception("volume import failed: %s", path)
+            QtWidgets.QMessageBox.critical(
+                self, "Import failed", f"{path}:\n{exc}\n\nSee the Log dock for the traceback."
+            )
         finally:
             progress.close()
         self.on_scene_edited()

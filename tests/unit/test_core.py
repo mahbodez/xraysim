@@ -28,6 +28,7 @@ from xraysim.core.transform import (
     quat_from_euler_xyz,
     quat_multiply,
     quat_to_euler_xyz,
+    quat_to_euler_xyz_near,
     quat_to_matrix,
 )
 from xraysim.core.units import (
@@ -134,6 +135,55 @@ class TestTransform:
         angles = (0.3, -0.7, 1.4)
         got = quat_to_euler_xyz(quat_from_euler_xyz(*angles))
         np.testing.assert_allclose(got, angles, atol=1e-9)
+
+    @pytest.mark.parametrize("axis", [0, 1, 2])
+    def test_half_turn_stays_on_the_axis_it_was_made_about(self, axis: int) -> None:
+        """A half turn about one axis must not read as half turns about the other two.
+
+        ``(180, 0, 180)`` and ``(0, 180, 0)`` are the same orientation, so a decomposition
+        is free to return either; returning the first makes a rotation the user applied to Y
+        reappear on X and Z the next time the object is selected.
+        """
+        angles = [0.0, 0.0, 0.0]
+        angles[axis] = math.pi
+        got = quat_to_euler_xyz(quat_from_euler_xyz(*angles))
+        np.testing.assert_allclose(got, angles, atol=1e-9)
+
+    def test_euler_branch_follows_the_reference(self) -> None:
+        """The decomposition closest to the previous angles is the one returned."""
+        q = quat_from_euler_xyz(math.pi, 0.0, math.pi)  # == (0, pi, 0)
+        near_zero = quat_to_euler_xyz_near(q, (0.0, 0.0, 0.0))
+        np.testing.assert_allclose(near_zero, (0.0, math.pi, 0.0), atol=1e-9)
+        near_other = quat_to_euler_xyz_near(q, (math.pi, 0.0, math.pi))
+        np.testing.assert_allclose(near_other, (math.pi, 0.0, math.pi), atol=1e-9)
+
+    def test_euler_reference_keeps_whole_turns(self) -> None:
+        """Angles past a full turn are kept, not wrapped back into (-180, 180]."""
+        angles = (0.0, 0.0, math.radians(350.0))
+        q = quat_from_euler_xyz(*angles)
+        got = quat_to_euler_xyz_near(q, angles)
+        np.testing.assert_allclose(got, angles, atol=1e-9)
+
+    @pytest.mark.parametrize(
+        "angles",
+        [
+            (0.0, math.pi / 2, 0.0),  # gimbal lock
+            (0.0, -math.pi / 2, 0.0),
+            (math.radians(45.0), math.pi / 2, math.radians(20.0)),
+            (math.radians(-120.0), math.radians(179.0), math.radians(95.0)),
+            (math.radians(30.0), math.radians(60.0), math.radians(90.0)),
+        ],
+    )
+    def test_every_decomposition_reproduces_the_rotation(
+        self, angles: tuple[float, float, float]
+    ) -> None:
+        """Whichever branch is chosen, it must describe the same orientation."""
+        q = quat_from_euler_xyz(*angles)
+        for reference in ((0.0, 0.0, 0.0), angles, (math.pi, math.pi, math.pi)):
+            back = quat_from_euler_xyz(*quat_to_euler_xyz_near(q, reference))
+            np.testing.assert_allclose(
+                quat_to_matrix(back), quat_to_matrix(q), atol=1e-9
+            )
 
     def test_rotation_is_orthonormal(self) -> None:
         """A rotation matrix stays orthonormal with determinant +1."""

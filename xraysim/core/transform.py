@@ -36,6 +36,7 @@ __all__ = [
     "quat_multiply",
     "quat_normalize",
     "quat_to_euler_xyz",
+    "quat_to_euler_xyz_near",
     "quat_to_matrix",
 ]
 
@@ -133,19 +134,59 @@ def quat_from_euler_xyz(rx: float, ry: float, rz: float) -> Quat:
     return quat_multiply(qz, quat_multiply(qy, qx))
 
 
-def quat_to_euler_xyz(q: Quat) -> tuple[float, float, float]:
-    """Inverse of :func:`quat_from_euler_xyz`; returns ``(rx, ry, rz)`` in radians."""
+def _euler_branches(q: Quat) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Both XYZ Euler solutions for ``q``.
+
+    Every rotation has two XYZ decompositions, related by ``(rx+pi, pi-ry, rz+pi)``. They
+    describe the *same* orientation, so a decomposition that always returns the first one
+    is free to hand back ``(180, 0, 180)`` for what the user typed as ``(0, 180, 0)``.
+    """
     m = quat_to_matrix(q)
-    sy = -m[2, 0]
-    sy = max(-1.0, min(1.0, float(sy)))
+    sy = max(-1.0, min(1.0, float(-m[2, 0])))
     ry = math.asin(sy)
     if abs(sy) < 0.999999:
         rx = math.atan2(m[2, 1], m[2, 2])
         rz = math.atan2(m[1, 0], m[0, 0])
-    else:  # gimbal lock
+    else:
+        # Gimbal lock: rx and rz are not separable, so put the whole turn on rx.
         rx = math.atan2(-m[1, 2], m[1, 1])
         rz = 0.0
-    return rx, ry, rz
+    return (rx, ry, rz), (rx + math.pi, math.pi - ry, rz + math.pi)
+
+
+def _wrap_near(angle: float, reference: float) -> float:
+    """``angle`` shifted by whole turns to sit closest to ``reference``."""
+    return angle - 2.0 * math.pi * round((angle - reference) / (2.0 * math.pi))
+
+
+def quat_to_euler_xyz_near(
+    q: Quat, reference: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    """XYZ Euler angles for ``q`` [rad], chosen closest to ``reference``.
+
+    Both branches and all whole-turn offsets describe the same orientation, so the UI can
+    keep showing the angles the user typed instead of an equivalent set that jumps between
+    axes. Pass ``(0, 0, 0)`` to get the plainest representation of a rotation.
+    """
+    best: tuple[float, float, float] | None = None
+    best_distance = math.inf
+    for branch in _euler_branches(q):
+        candidate = tuple(_wrap_near(a, r) for a, r in zip(branch, reference))
+        distance = sum((a - r) ** 2 for a, r in zip(candidate, reference))
+        if distance < best_distance - 1e-12:
+            best_distance = distance
+            best = (candidate[0], candidate[1], candidate[2])
+    assert best is not None
+    return best
+
+
+def quat_to_euler_xyz(q: Quat) -> tuple[float, float, float]:
+    """Inverse of :func:`quat_from_euler_xyz`; returns ``(rx, ry, rz)`` in radians.
+
+    Of the two equivalent decompositions this returns the one closest to zero, so a half
+    turn about Y reads as ``(0, 180, 0)`` rather than the equally valid ``(180, 0, 180)``.
+    """
+    return quat_to_euler_xyz_near(q, (0.0, 0.0, 0.0))
 
 
 def look_at_rotation(forward: NDArray[np.float64], up: NDArray[np.float64]) -> Quat:

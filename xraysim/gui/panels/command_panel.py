@@ -11,6 +11,7 @@ evaluation graph, and no general modifier system exists behind it.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -24,7 +25,7 @@ from xraysim.core.commands import (
 )
 from xraysim.core.events import ChangeKind
 from xraysim.core.nodes import MeshNode
-from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz
+from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz_near
 from xraysim.geometry.primitives import PRIMITIVES
 from xraysim.materials.presets import preset_names
 
@@ -54,15 +55,55 @@ class Rollout(QtWidgets.QGroupBox):
                 widget.setVisible(on)
 
 
+def _stepper_width(box: QtWidgets.QAbstractSpinBox) -> int:
+    """Pixels the platform style spends on a spin box's frame and stepper buttons.
+
+    Worth measuring rather than assuming: the Windows 11 style puts the two buttons side by
+    side and takes about 50 px, twice what a stacked pair costs, and it all scales with the
+    display's DPI.
+    """
+    probe = QtWidgets.QStyleOptionSpinBox()
+    probe.initFrom(box)
+    probe.subControls = (
+        QtWidgets.QStyle.SubControl.SC_SpinBoxUp
+        | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
+        | QtWidgets.QStyle.SubControl.SC_SpinBoxEditField
+    )
+    probe.rect = QtCore.QRect(0, 0, 400, box.sizeHint().height())
+    # Measured from the buttons, not from SC_SpinBoxEditField: under a stylesheet Qt reports
+    # an edit field that spans the whole widget and then draws the buttons on top of it.
+    buttons = box.style().subControlRect(
+        QtWidgets.QStyle.ComplexControl.CC_SpinBox,
+        probe,
+        QtWidgets.QStyle.SubControl.SC_SpinBoxUp,
+        box,
+    )
+    return 400 - min(buttons.x(), 400)
+
+
 def _spin(
     minimum: float, maximum: float, step: float = 1.0, decimals: int = 3
 ) -> QtWidgets.QDoubleSpinBox:
-    """A configured double spin box."""
+    """A configured double spin box that shrinks with its panel.
+
+    Left alone, a spin box demands room for its widest possible value -- twelve characters
+    for a millimetre position -- and refuses to shrink. Three of those in an X/Y/Z row
+    overflow the command panel, and the overflow is *clipped*, not scrolled, which is how
+    the Z field and its stepper buttons come to be missing entirely. Here the box may
+    shrink to a readable value plus its buttons, and shares the leftover space evenly.
+    """
     box = QtWidgets.QDoubleSpinBox()
     box.setRange(minimum, maximum)
     box.setSingleStep(step)
     box.setDecimals(decimals)
     box.setKeyboardTracking(False)
+    box.setAccelerated(True)
+    box.setMinimumWidth(
+        _stepper_width(box) + box.fontMetrics().horizontalAdvance("-1000.00")
+    )
+    box.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+    )
     return box
 
 
@@ -82,6 +123,14 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.node_id: str | None = None
         self._primitive_key = "box"
         self._updating = False
+        self._euler_deg: dict[str, tuple[float, float, float]] = {}
+        """Last angles shown per node, so the spin boxes keep the user's own numbers.
+
+        A quaternion has no memory of which Euler triple produced it, and every rotation
+        has two equally valid XYZ decompositions. Without a per-node record, typing 180
+        into Y and coming back to the object shows 180 in X and Z instead -- the same
+        orientation, spread across the axes the user did not touch.
+        """
 
         self.setTabPosition(QtWidgets.QTabWidget.TabPosition.North)
         self.addTab(self._build_create(), "Create")
@@ -256,22 +305,38 @@ class CommandPanel(QtWidgets.QTabWidget):
 
         # --- Transform ---
         self.transform_rollout = Rollout("Transform")
-        self.pos_spins = [_spin(-1e6, 1e6, 1.0, 3) for _ in range(3)]
-        self.rot_spins = [_spin(-360.0, 360.0, 1.0, 3) for _ in range(3)]
-        self.scale_spins = [_spin(0.001, 1000.0, 0.01, 4) for _ in range(3)]
-        for label, spins in (
-            ("Position (mm)", self.pos_spins),
-            ("Rotation (deg)", self.rot_spins),
-            ("Scale", self.scale_spins),
+        self.pos_spins = [_spin(-1e5, 1e5, 1.0, 2) for _ in range(3)]
+        self.rot_spins = [_spin(-360.0, 360.0, 1.0, 2) for _ in range(3)]
+        self.scale_spins = [_spin(0.001, 1000.0, 0.01, 3) for _ in range(3)]
+
+        # A grid rather than three independent rows: X, Y and Z line up in columns of
+        # equal width, and the whole block scales with the panel instead of overflowing it.
+        grid_host = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(grid_host)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(3)
+        for column, axis in enumerate("XYZ"):
+            heading = QtWidgets.QLabel(axis)
+            heading.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            heading.setStyleSheet("color: #9a9a9a; font-size: 11px;")
+            grid.addWidget(heading, 0, column + 1)
+            grid.setColumnStretch(column + 1, 1)
+        for row, (label, spins) in enumerate(
+            (
+                ("Position (mm)", self.pos_spins),
+                ("Rotation (deg)", self.rot_spins),
+                ("Scale", self.scale_spins),
+            ),
+            start=1,
         ):
-            row = QtWidgets.QWidget()
-            row_layout = QtWidgets.QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            for axis, spin in zip("XYZ", spins):
-                row_layout.addWidget(QtWidgets.QLabel(axis))
-                row_layout.addWidget(spin)
+            caption = QtWidgets.QLabel(label)
+            caption.setWordWrap(True)  # so the label, not the fields, gives up space first
+            grid.addWidget(caption, row, 0)
+            for column, spin in enumerate(spins):
+                grid.addWidget(spin, row, column + 1)
                 spin.valueChanged.connect(self._apply_transform)
-            self.transform_rollout.body.addRow(label, row)
+        self.transform_rollout.body.addRow(grid_host)
         layout.addWidget(self.transform_rollout)
 
         # --- Material assignment ---
@@ -318,6 +383,13 @@ class CommandPanel(QtWidgets.QTabWidget):
 
         layout.addStretch(1)
         page.setWidget(inner)
+        # A scroll area is happy to be narrower than its contents, and it only scrolls
+        # vertically here, so the right-hand edge -- the Z field and every stepper button
+        # -- would be quietly cut off. Claiming the width the contents actually need makes
+        # the dock refuse to be dragged that narrow instead.
+        page.setMinimumWidth(
+            inner.minimumSizeHint().width() + page.verticalScrollBar().sizeHint().width() + 8
+        )
         return page
 
     # ------------------------------------------------------------------ Display
@@ -430,6 +502,20 @@ class CommandPanel(QtWidgets.QTabWidget):
         return page
 
     # ------------------------------------------------------------------ binding
+    def _euler_for(self, node_id: str, rotation: np.ndarray) -> tuple[float, float, float]:
+        """Rotation as XYZ Euler *degrees*, continuous with what was last shown.
+
+        The stored angles are only a display hint: the node's quaternion stays the single
+        source of truth, and a rotation applied elsewhere (a gizmo drag, an undo) is picked
+        up because the branch is re-solved against the hint rather than trusted blindly.
+        """
+        hint = self._euler_deg.get(node_id, (0.0, 0.0, 0.0))
+        reference = (math.radians(hint[0]), math.radians(hint[1]), math.radians(hint[2]))
+        rx, ry, rz = quat_to_euler_xyz_near(rotation, reference)
+        degrees = (math.degrees(rx), math.degrees(ry), math.degrees(rz))
+        self._euler_deg[node_id] = degrees
+        return degrees
+
     def set_node(self, node_id: str | None) -> None:
         """Bind the Modify tab to a node."""
         self.node_id = node_id
@@ -457,8 +543,10 @@ class CommandPanel(QtWidgets.QTabWidget):
             t = node.transform
             for spin, value in zip(self.pos_spins, t.translation):
                 spin.setValue(float(value))
-            for spin, value in zip(self.rot_spins, quat_to_euler_xyz(t.rotation)):
-                spin.setValue(float(np.degrees(value)))
+            for spin, value in zip(
+                self.rot_spins, self._euler_for(node.node_id, t.rotation)
+            ):
+                spin.setValue(float(value))
             for spin, value in zip(self.scale_spins, t.scale):
                 spin.setValue(float(value))
 
@@ -513,13 +601,16 @@ class CommandPanel(QtWidgets.QTabWidget):
         node = self.scene.get(self.node_id)
         if node is None:
             return
+        rx, ry, rz = (s.value() for s in self.rot_spins)
         transform = Transform(
             translation=np.array([s.value() for s in self.pos_spins]),
             rotation=quat_from_euler_xyz(
-                *[np.radians(s.value()) for s in self.rot_spins]
+                math.radians(rx), math.radians(ry), math.radians(rz)
             ),
             scale=np.array([s.value() for s in self.scale_spins]),
         )
+        # Typed angles win over any decomposition of the quaternion they produced.
+        self._euler_deg[self.node_id] = (rx, ry, rz)
         self.stack.execute(TransformCommand(self.node_id, transform))
         self.sceneEdited.emit()
 

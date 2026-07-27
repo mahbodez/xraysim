@@ -7,7 +7,9 @@ the wrong scope, a stretched ActiveShade blit) only exist in the wiring.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Iterator
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,7 +19,7 @@ pytest.importorskip("moderngl")
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from xraysim.core.nodes import MeshNode
+from xraysim.core.nodes import MeshNode, VolumeNode
 from xraysim.gui import MATERIAL_MIME_TYPE
 from xraysim.gui.main_window import MainWindow, _default_scene
 from xraysim.gui.panels.material_editor import material_mime_data
@@ -64,6 +66,52 @@ class TestCreateTab:
         assert len(window.scene.nodes) == before + 1
         node = window.scene[window.viewport.selected_id]
         assert isinstance(node, MeshNode) and node.vertices.size
+
+
+class TestVolumeImport:
+    """The Import Volume action, which had no coverage when it was silently broken."""
+
+    def test_import_adds_a_volume_node(
+        self,
+        window: MainWindow,
+        qapp: QtWidgets.QApplication,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        sitk = pytest.importorskip("SimpleITK")
+        image = sitk.GetImageFromArray(np.full((4, 8, 8), 40, dtype=np.int16))
+        image.SetSpacing((1.0, 1.0, 2.0))
+        path = tmp_path / "ct.nii.gz"
+        sitk.WriteImage(image, str(path))
+
+        monkeypatch.setattr(MainWindow, "_ask_volume_path", lambda self: str(path))
+        failures: list[str] = []
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox, "critical", lambda *a, **k: failures.append(str(a[2]))
+        )
+
+        window.import_volume()
+        qapp.processEvents()
+
+        assert not failures, failures[0]
+        volumes = [n for n in window.scene.nodes if isinstance(n, VolumeNode)]
+        assert len(volumes) == 1
+        assert volumes[0].name == "ct"
+        assert volumes[0].shape_zyx == (4, 8, 8)
+
+    def test_cancelling_the_chooser_imports_nothing(
+        self, window: MainWindow, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No button clicked means no file dialog and no import."""
+        monkeypatch.setattr(QtWidgets.QMessageBox, "exec", lambda self: 0)
+        opened: list[str] = []
+        monkeypatch.setattr(
+            QtWidgets.QFileDialog,
+            "getOpenFileName",
+            lambda *a, **k: (opened.append("open"), ("", ""))[1],
+        )
+        assert window._ask_volume_path() == ""
+        assert not opened
 
 
 class TestMaterialDragAndDrop:
@@ -169,6 +217,194 @@ class TestHotkeys:
             send_key(window.viewport, QtCore.Qt.Key.Key_Delete)
             assert window.scene.get(node.node_id) is not None
         assert len(warned) == 2
+
+
+class TestTransformRollout:
+    """The Modify tab's X/Y/Z rows: stable angles, and steppers you can actually reach."""
+
+    @staticmethod
+    def _spin_values(spins: list[QtWidgets.QDoubleSpinBox]) -> tuple[float, ...]:
+        return tuple(round(s.value(), 6) for s in spins)
+
+    def test_typed_rotation_survives_a_reselect(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """A half turn typed into Y comes back as a half turn about Y, not about X and Z."""
+        window.create_primitive("box")
+        qapp.processEvents()
+        node_id = window.viewport.selected_id
+        panel = window.command_panel
+
+        panel.rot_spins[1].setValue(180.0)
+        qapp.processEvents()
+
+        panel.set_node(None)
+        panel.set_node(node_id)
+        qapp.processEvents()
+        assert self._spin_values(panel.rot_spins) == (0.0, 180.0, 0.0)
+
+    def test_shown_angles_always_describe_the_stored_rotation(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """The panel may choose any decomposition, but never a different orientation."""
+        from xraysim.core.transform import (
+            quat_from_axis_angle,
+            quat_from_euler_xyz,
+            quat_to_matrix,
+        )
+
+        window.create_primitive("box")
+        qapp.processEvents()
+        node_id = window.viewport.selected_id
+        panel = window.command_panel
+
+        # A rotation applied from outside the panel, as a gizmo drag would.
+        node = window.scene[node_id]
+        node.transform.rotation = quat_from_axis_angle(np.array([1.0, 1.0, 0.3]), 2.4)
+        panel.set_node(node_id)
+        qapp.processEvents()
+
+        shown = quat_from_euler_xyz(*(np.radians(s.value()) for s in panel.rot_spins))
+        # The fields show hundredths of a degree, which bounds the agreement.
+        np.testing.assert_allclose(
+            quat_to_matrix(shown), quat_to_matrix(node.transform.rotation), atol=1e-3
+        )
+
+    def test_dragging_past_a_half_turn_stays_on_one_axis(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """Rotating on through 180 degrees keeps reading as Y, not as X and Z."""
+        from xraysim.core.transform import quat_from_axis_angle, quat_multiply
+
+        window.create_primitive("box")
+        qapp.processEvents()
+        node_id = window.viewport.selected_id
+        node = window.scene[node_id]
+        panel = window.command_panel
+
+        shown = []
+        for _ in range(12):  # 12 x 20 degrees = 240 degrees about world Y
+            node.transform.rotation = quat_multiply(
+                quat_from_axis_angle(np.array([0.0, 1.0, 0.0]), np.radians(20.0)),
+                node.transform.rotation,
+            )
+            panel.set_node(node_id)
+            qapp.processEvents()
+            shown.append(tuple(round(s.value(), 3) for s in panel.rot_spins))
+
+        assert shown[-1][1] == pytest.approx(240.0, abs=0.02), shown
+        assert all(abs(x) < 0.02 and abs(z) < 0.02 for x, _, z in shown), shown
+        assert all(b[1] > a[1] for a, b in itertools.pairwise(shown)), shown
+
+    def test_repeated_edits_do_not_drift(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """Stepping an angle up and back down returns to where it started."""
+        window.create_primitive("box")
+        qapp.processEvents()
+        panel = window.command_panel
+        panel.rot_spins[1].setValue(90.0)
+        qapp.processEvents()
+        for _ in range(4):
+            panel.rot_spins[1].stepUp()
+            qapp.processEvents()
+        for _ in range(4):
+            panel.rot_spins[1].stepDown()
+            qapp.processEvents()
+        assert self._spin_values(panel.rot_spins) == (0.0, 90.0, 0.0)
+
+    def test_every_axis_field_fits_inside_the_panel(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """Including the stepper buttons, which sit at the right-hand edge of each field.
+
+        The row used to demand more width than the panel had and was clipped rather than
+        scrolled, so the Z field and its buttons were simply not on screen.
+        """
+        panel = window.command_panel
+        window.create_primitive("box")
+        qapp.processEvents()
+        page = panel.widget(1)
+        assert isinstance(page, QtWidgets.QScrollArea)
+
+        for spins in (panel.pos_spins, panel.rot_spins, panel.scale_spins):
+            for axis, box in zip("XYZ", spins):
+                assert box.minimumWidth() > 0
+                # The field must be able to shrink to fit a narrow panel...
+                assert box.minimumWidth() < box.sizeHint().width() + 1
+                # ...and must never be asked to be narrower than its own buttons.
+                option = QtWidgets.QStyleOptionSpinBox()
+                option.initFrom(box)
+                option.rect = QtCore.QRect(0, 0, box.minimumWidth(), box.height())
+                option.subControls = (
+                    QtWidgets.QStyle.SubControl.SC_SpinBoxUp
+                    | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
+                )
+                for name, control in (
+                    ("up", QtWidgets.QStyle.SubControl.SC_SpinBoxUp),
+                    ("down", QtWidgets.QStyle.SubControl.SC_SpinBoxDown),
+                ):
+                    rect = box.style().subControlRect(
+                        QtWidgets.QStyle.ComplexControl.CC_SpinBox, option, control, box
+                    )
+                    assert rect.width() > 0 and rect.height() > 0, f"{axis} {name} button"
+                    assert rect.right() <= box.minimumWidth(), f"{axis} {name} button"
+
+    def test_the_panel_asks_for_the_width_its_contents_need(
+        self, window: MainWindow
+    ) -> None:
+        """So the dock clamps instead of cutting the right-hand column off."""
+        page = window.command_panel.widget(1)
+        assert isinstance(page, QtWidgets.QScrollArea)
+        contents = page.widget().minimumSizeHint().width()
+        assert page.minimumWidth() >= contents
+
+    def test_stepper_clicks_change_the_value(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """Both buttons of all nine fields respond to a click on their own rectangle."""
+        window.create_primitive("box")
+        qapp.processEvents()
+        panel = window.command_panel
+
+        for spins in (panel.pos_spins, panel.rot_spins, panel.scale_spins):
+            for axis, box in zip("XYZ", spins):
+                option = QtWidgets.QStyleOptionSpinBox()
+                option.initFrom(box)
+                option.rect = box.rect()
+                option.subControls = (
+                    QtWidgets.QStyle.SubControl.SC_SpinBoxUp
+                    | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
+                )
+                for name, control, sign in (
+                    ("up", QtWidgets.QStyle.SubControl.SC_SpinBoxUp, 1.0),
+                    ("down", QtWidgets.QStyle.SubControl.SC_SpinBoxDown, -1.0),
+                ):
+                    rect = box.style().subControlRect(
+                        QtWidgets.QStyle.ComplexControl.CC_SpinBox, option, control, box
+                    )
+                    before = box.value()
+                    for kind in (
+                        QtCore.QEvent.Type.MouseButtonPress,
+                        QtCore.QEvent.Type.MouseButtonRelease,
+                    ):
+                        QtWidgets.QApplication.sendEvent(
+                            box,
+                            QtGui.QMouseEvent(
+                                kind,
+                                QtCore.QPointF(rect.center()),
+                                QtCore.Qt.MouseButton.LeftButton,
+                                QtCore.Qt.MouseButton.LeftButton
+                                if kind == QtCore.QEvent.Type.MouseButtonPress
+                                else QtCore.Qt.MouseButton.NoButton,
+                                QtCore.Qt.KeyboardModifier.NoModifier,
+                            ),
+                        )
+                    qapp.processEvents()
+                    delta = box.value() - before
+                    assert delta * sign > 0, f"{axis} {name} button did nothing"
+                    box.setValue(before)
+                    qapp.processEvents()
 
 
 class TestActiveShadeFraming:
