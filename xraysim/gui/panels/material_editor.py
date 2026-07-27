@@ -26,6 +26,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from xraysim.core.units import ENERGY_GRID_KEV
 from xraysim.gui import MATERIAL_MIME_TYPE
+from xraysim.gui.widgets.numeric import NumericField
 from xraysim.materials.material import CompositionError, Material
 from xraysim.materials.presets import preset_names
 
@@ -137,12 +138,10 @@ class MaterialEditor(QtWidgets.QWidget):
         comp_layout.addWidget(self.table)
 
         density_row = QtWidgets.QHBoxLayout()
-        density_row.addWidget(QtWidgets.QLabel("Density (g/cm3)"))
-        self.density_spin = QtWidgets.QDoubleSpinBox()
-        self.density_spin.setRange(0.0, 25.0)
-        self.density_spin.setDecimals(5)
-        self.density_spin.setSingleStep(0.01)
-        self.density_spin.setKeyboardTracking(False)
+        density_row.addWidget(QtWidgets.QLabel("Density"))
+        self.density_spin = NumericField(
+            minimum=0.0, maximum=25.0, step=0.01, decimals=5, unit="g/cm3"
+        )
         density_row.addWidget(self.density_spin)
         comp_layout.addLayout(density_row)
 

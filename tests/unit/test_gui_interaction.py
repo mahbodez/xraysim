@@ -10,6 +10,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -261,11 +262,21 @@ class TestHotkeys:
 
 
 class TestTransformRollout:
-    """The Modify tab's X/Y/Z rows: stable angles, and steppers you can actually reach."""
+    """The Modify tab's X/Y/Z rows: stable angles, and fields you can actually reach."""
 
     @staticmethod
-    def _spin_values(spins: list[QtWidgets.QDoubleSpinBox]) -> tuple[float, ...]:
+    def _spin_values(spins: list[Any]) -> tuple[float, ...]:
         return tuple(round(s.value(), 6) for s in spins)
+
+    @staticmethod
+    def _step(field: Any, key: QtCore.Qt.Key) -> None:
+        """One keyboard step -- the scrub field's replacement for a stepper button."""
+        QtWidgets.QApplication.sendEvent(
+            field,
+            QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress, key, QtCore.Qt.KeyboardModifier.NoModifier
+            ),
+        )
 
     def test_typed_rotation_survives_a_reselect(
         self, window: MainWindow, qapp: QtWidgets.QApplication
@@ -347,20 +358,21 @@ class TestTransformRollout:
         panel.rot_spins[1].setValue(90.0)
         qapp.processEvents()
         for _ in range(4):
-            panel.rot_spins[1].stepUp()
+            self._step(panel.rot_spins[1], QtCore.Qt.Key.Key_Up)
             qapp.processEvents()
         for _ in range(4):
-            panel.rot_spins[1].stepDown()
+            self._step(panel.rot_spins[1], QtCore.Qt.Key.Key_Down)
             qapp.processEvents()
         assert self._spin_values(panel.rot_spins) == (0.0, 90.0, 0.0)
 
     def test_every_axis_field_fits_inside_the_panel(
         self, window: MainWindow, qapp: QtWidgets.QApplication
     ) -> None:
-        """Including the stepper buttons, which sit at the right-hand edge of each field.
+        """All nine fields must be fully on screen, not clipped at the panel edge.
 
         The row used to demand more width than the panel had and was clipped rather than
-        scrolled, so the Z field and its buttons were simply not on screen.
+        scrolled, so the Z field and its buttons were simply not on screen. The scrub
+        field has no stepper buttons to reserve space for, but it still has to fit.
         """
         panel = window.command_panel
         window.create_primitive("box")
@@ -371,42 +383,59 @@ class TestTransformRollout:
 
         for spins in (panel.pos_spins, panel.rot_spins, panel.scale_spins):
             for axis, box in zip("XYZ", spins):
-                assert box.minimumWidth() > 0
-                option = QtWidgets.QStyleOptionSpinBox()
-                option.initFrom(box)
-                option.rect = QtCore.QRect(0, 0, box.minimumWidth(), box.height())
-                edit_rect = box.style().subControlRect(
-                    QtWidgets.QStyle.ComplexControl.CC_SpinBox,
-                    option,
-                    QtWidgets.QStyle.SubControl.SC_SpinBoxEditField,
-                    box,
-                )
-                assert (
-                    edit_rect.width()
-                    >= box.fontMetrics().horizontalAdvance("0000.00")
-                ), f"{axis} edit field too narrow"
-                # ...and must never be asked to be narrower than its own buttons.
-                option.subControls = (
-                    QtWidgets.QStyle.SubControl.SC_SpinBoxUp
-                    | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
-                )
-                for name, control in (
-                    ("up", QtWidgets.QStyle.SubControl.SC_SpinBoxUp),
-                    ("down", QtWidgets.QStyle.SubControl.SC_SpinBoxDown),
+                assert box.minimumSizeHint().width() > 0
+                assert box.width() >= box.minimumSizeHint().width(), f"{axis} field clipped"
+                # Every field's right edge must lie inside the panel it sits in.
+                right = box.mapTo(panel, QtCore.QPoint(box.width(), 0)).x()
+                assert right <= panel.width(), f"{axis} field runs past the panel edge"
+
+    def test_a_drag_on_the_arrow_column_steps_the_value(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """The stepper affordance: a vertical drag in the arrow column scrubs (section 4.3)."""
+        window.create_primitive("box")
+        qapp.processEvents()
+        panel = window.command_panel
+
+        for spins in (panel.pos_spins, panel.rot_spins, panel.scale_spins):
+            for axis, box in zip("XYZ", spins):
+                x = box.width() - 5
+                before = box.value()
+                for kind, y, buttons in (
+                    (QtCore.QEvent.Type.MouseButtonPress, 10,
+                     QtCore.Qt.MouseButton.LeftButton),
+                    (QtCore.QEvent.Type.MouseMove, -40, QtCore.Qt.MouseButton.LeftButton),
+                    (QtCore.QEvent.Type.MouseButtonRelease, -40,
+                     QtCore.Qt.MouseButton.NoButton),
                 ):
-                    rect = box.style().subControlRect(
-                        QtWidgets.QStyle.ComplexControl.CC_SpinBox, option, control, box
+                    point = QtCore.QPointF(x, y)
+                    QtWidgets.QApplication.sendEvent(
+                        box,
+                        QtGui.QMouseEvent(
+                            kind, point, box.mapToGlobal(point),
+                            QtCore.Qt.MouseButton.LeftButton
+                            if kind is not QtCore.QEvent.Type.MouseMove
+                            else QtCore.Qt.MouseButton.NoButton,
+                            buttons,
+                            QtCore.Qt.KeyboardModifier.NoModifier,
+                        ),
                     )
-                    assert rect.width() > 0 and rect.height() > 0, f"{axis} {name} button"
-                    assert rect.right() <= box.minimumWidth(), f"{axis} {name} button"
+                qapp.processEvents()
+                assert box.value() > before, f"{axis} arrow column did nothing"
+                box.setValue(before)
+                qapp.processEvents()
 
     def test_transform_fields_grow_with_a_wider_dock(
         self, window: MainWindow, qapp: QtWidgets.QApplication
     ) -> None:
-        """Spin boxes should keep filling the command panel as the dock is widened."""
+        """Numeric fields should keep filling the command panel as the dock is widened."""
         window.create_primitive("box")
         qapp.processEvents()
         panel = window.command_panel
+        # Creating a primitive leaves the Create tab in front; a hidden stacked page keeps
+        # its stale geometry, so the Modify tab has to be on screen to be measured at all.
+        panel.setCurrentIndex(1)
+        qapp.processEvents()
         window.resizeDocks(
             [window.dock_command], [400], QtCore.Qt.Orientation.Horizontal
         )
@@ -421,52 +450,37 @@ class TestTransformRollout:
         wide = panel.pos_spins[0].width()
         assert wide > narrow + 40
 
-    def test_stepper_clicks_change_the_value(
+    def test_a_scrub_in_the_transform_row_is_one_undo_entry(
         self, window: MainWindow, qapp: QtWidgets.QApplication
     ) -> None:
-        """Both buttons of all nine fields respond to a click on their own rectangle."""
+        """Section 4.4: dragging a position field must not fill the undo stack."""
         window.create_primitive("box")
         qapp.processEvents()
         panel = window.command_panel
+        field = panel.pos_spins[0]
+        before = len(window.stack._undo)
 
-        for spins in (panel.pos_spins, panel.rot_spins, panel.scale_spins):
-            for axis, box in zip("XYZ", spins):
-                option = QtWidgets.QStyleOptionSpinBox()
-                option.initFrom(box)
-                option.rect = box.rect()
-                option.subControls = (
-                    QtWidgets.QStyle.SubControl.SC_SpinBoxUp
-                    | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
-                )
-                for name, control, sign in (
-                    ("up", QtWidgets.QStyle.SubControl.SC_SpinBoxUp, 1.0),
-                    ("down", QtWidgets.QStyle.SubControl.SC_SpinBoxDown, -1.0),
-                ):
-                    rect = box.style().subControlRect(
-                        QtWidgets.QStyle.ComplexControl.CC_SpinBox, option, control, box
-                    )
-                    before = box.value()
-                    for kind in (
-                        QtCore.QEvent.Type.MouseButtonPress,
-                        QtCore.QEvent.Type.MouseButtonRelease,
-                    ):
-                        QtWidgets.QApplication.sendEvent(
-                            box,
-                            QtGui.QMouseEvent(
-                                kind,
-                                QtCore.QPointF(rect.center()),
-                                QtCore.Qt.MouseButton.LeftButton,
-                                QtCore.Qt.MouseButton.LeftButton
-                                if kind == QtCore.QEvent.Type.MouseButtonPress
-                                else QtCore.Qt.MouseButton.NoButton,
-                                QtCore.Qt.KeyboardModifier.NoModifier,
-                            ),
-                        )
-                    qapp.processEvents()
-                    delta = box.value() - before
-                    assert delta * sign > 0, f"{axis} {name} button did nothing"
-                    box.setValue(before)
-                    qapp.processEvents()
+        for kind, x, buttons in (
+            (QtCore.QEvent.Type.MouseButtonPress, 10, QtCore.Qt.MouseButton.LeftButton),
+            *[
+                (QtCore.QEvent.Type.MouseMove, x, QtCore.Qt.MouseButton.LeftButton)
+                for x in range(11, 60)
+            ],
+            (QtCore.QEvent.Type.MouseButtonRelease, 60, QtCore.Qt.MouseButton.NoButton),
+        ):
+            point = QtCore.QPointF(x, 10)
+            QtWidgets.QApplication.sendEvent(
+                field,
+                QtGui.QMouseEvent(
+                    kind, point, field.mapToGlobal(point),
+                    QtCore.Qt.MouseButton.LeftButton
+                    if kind is not QtCore.QEvent.Type.MouseMove
+                    else QtCore.Qt.MouseButton.NoButton,
+                    buttons, QtCore.Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        qapp.processEvents()
+        assert len(window.stack._undo) == before + 1
 
 
 class TestSelectionCycling:

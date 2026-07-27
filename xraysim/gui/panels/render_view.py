@@ -9,6 +9,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from xraysim.core.nodes import MeshNode
+from xraysim.gui.widgets.numeric import ScrubSlider
 
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.scene import Scene
@@ -38,18 +39,23 @@ class RenderView(QtWidgets.QWidget):
         controls.addWidget(QtWidgets.QLabel("AOV"))
         controls.addWidget(self.aov_combo)
 
-        self.window_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.window_slider.setRange(1, 100)
-        self.window_slider.setValue(100)
+        # Scrub sliders rather than QSlider handles: the same drag/type/expression
+        # interaction as every other numeric field, and a radiologist can type an exact
+        # window instead of hunting for it with a 100-step handle.
+        self.window_slider = ScrubSlider(
+            1.0, 100.0, value=100.0, decimals=0, unit="%", default=100.0
+        )
+        self.window_slider.setToolTip("Window width, as a percentage of the displayed range")
         self.window_slider.valueChanged.connect(self._redraw)
-        self.level_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.level_slider.setRange(0, 100)
-        self.level_slider.setValue(50)
+        self.level_slider = ScrubSlider(
+            0.0, 100.0, value=50.0, decimals=0, unit="%", default=50.0
+        )
+        self.level_slider.setToolTip("Window level, as a percentage of the displayed range")
         self.level_slider.valueChanged.connect(self._redraw)
         controls.addWidget(QtWidgets.QLabel("W"))
-        controls.addWidget(self.window_slider)
+        controls.addWidget(self.window_slider, 1)
         controls.addWidget(QtWidgets.QLabel("L"))
-        controls.addWidget(self.level_slider)
+        controls.addWidget(self.level_slider, 1)
 
         self.invert_check = QtWidgets.QCheckBox("Invert")
         self.invert_check.toggled.connect(self._redraw)

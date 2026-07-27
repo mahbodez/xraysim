@@ -1,4 +1,4 @@
-"""The Max-style Command Panel (specification sections 10.2 and 1.1).
+﻿"""The Max-style Command Panel (specification sections 10.2 and 1.1).
 
 Tabs: **Create | Modify | Display | Render**.
 
@@ -27,6 +27,7 @@ from xraysim.core.events import ChangeKind
 from xraysim.core.nodes import MeshNode
 from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz_near
 from xraysim.geometry.primitives import PRIMITIVES
+from xraysim.gui.widgets.numeric import AngleField, IntSpin, NumericField, bind_undo
 from xraysim.materials.presets import preset_names
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -99,57 +100,31 @@ class Rollout(QtWidgets.QWidget):
         self._content.setVisible(on)
 
 
-def _stepper_width(box: QtWidgets.QAbstractSpinBox) -> int:
-    """Pixels the platform style spends on a spin box's frame and stepper buttons.
-
-    Worth measuring rather than assuming: the Windows 11 style puts the two buttons side by
-    side and takes about 50 px, twice what a stacked pair costs, and it all scales with the
-    display's DPI.
-    """
-    probe = QtWidgets.QStyleOptionSpinBox()
-    probe.initFrom(box)
-    probe.subControls = (
-        QtWidgets.QStyle.SubControl.SC_SpinBoxUp
-        | QtWidgets.QStyle.SubControl.SC_SpinBoxDown
-        | QtWidgets.QStyle.SubControl.SC_SpinBoxEditField
-    )
-    probe.rect = QtCore.QRect(0, 0, 400, box.sizeHint().height())
-    # Measured from the buttons, not from SC_SpinBoxEditField: under a stylesheet Qt reports
-    # an edit field that spans the whole widget and then draws the buttons on top of it.
-    buttons = box.style().subControlRect(
-        QtWidgets.QStyle.ComplexControl.CC_SpinBox,
-        probe,
-        QtWidgets.QStyle.SubControl.SC_SpinBoxUp,
-        box,
-    )
-    return 400 - min(buttons.x(), 400)
-
-
 def _spin(
-    minimum: float, maximum: float, step: float = 1.0, decimals: int = 3
-) -> QtWidgets.QDoubleSpinBox:
-    """A configured double spin box that shrinks with its panel.
+    minimum: float,
+    maximum: float,
+    step: float = 1.0,
+    decimals: int = 3,
+    *,
+    unit: str = "",
+    logarithmic: bool = False,
+) -> NumericField:
+    """A configured scrub field (spec v2 section 4).
 
-    Left alone, a spin box demands room for its widest possible value -- twelve characters
-    for a millimetre position -- and refuses to shrink. Three of those in an X/Y/Z row
-    overflow the command panel, and the overflow is *clipped*, not scrolled, which is how
-    the Z field and its stepper buttons come to be missing entirely. Here the box may
-    shrink to a readable value plus its buttons, and shares the leftover space evenly.
+    This used to be a ``QDoubleSpinBox`` with a measured minimum width, because a spin box
+    demands room for its widest possible value and refuses to shrink -- three of them in an
+    X/Y/Z row overflowed the command panel, and the overflow was *clipped*, which is how
+    the Z field came to be missing entirely. The scrub field has no stepper buttons to
+    reserve space for and shrinks to a readable value, so that whole workaround is gone.
     """
-    box = QtWidgets.QDoubleSpinBox()
-    box.setRange(minimum, maximum)
-    box.setSingleStep(step)
-    box.setDecimals(decimals)
-    box.setKeyboardTracking(False)
-    box.setAccelerated(True)
-    # Keep enough editable width so the value never sits under the buttons.
-    box.setMinimumWidth(
-        _stepper_width(box) + box.fontMetrics().horizontalAdvance("-100000.00")
+    return NumericField(
+        minimum=minimum,
+        maximum=maximum,
+        step=step,
+        decimals=decimals,
+        unit=unit,
+        logarithmic=logarithmic,
     )
-    box.setSizePolicy(
-        QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
-    )
-    return box
 
 
 def _scroll_page(inner: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
@@ -241,7 +216,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         self._param_form.setFieldGrowthPolicy(
             QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
         )
-        self._param_widgets: dict[str, QtWidgets.QAbstractSpinBox] = {}
+        self._param_widgets: dict[str, NumericField] = {}
         self.create_rollout.add_section(self._param_host)
 
         self.create_name = QtWidgets.QLineEdit()
@@ -286,17 +261,19 @@ class CommandPanel(QtWidgets.QTabWidget):
         self._param_widgets.clear()
 
         for parameter in spec.parameters:
-            box: QtWidgets.QAbstractSpinBox
+            box: NumericField
             if parameter.integer:
-                box = QtWidgets.QSpinBox()
-                box.setRange(int(parameter.minimum), int(parameter.maximum))
-                box.setValue(int(parameter.default))
+                box = IntSpin(
+                    minimum=int(parameter.minimum),
+                    maximum=int(parameter.maximum),
+                    value=int(parameter.default),
+                )
             else:
                 box = _spin(parameter.minimum, parameter.maximum, 1.0, 3)
                 box.setValue(float(parameter.default))
-            box.setKeyboardTracking(False)
+            box.setDefaultValue(float(parameter.default))
             if parameter.unit:
-                box.setSuffix(f" {parameter.unit}")
+                box.setSuffix(parameter.unit)
             self._param_form.addRow(parameter.label, box)
             self._param_widgets[parameter.key] = box
 
@@ -330,7 +307,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         spec = PRIMITIVES[self._primitive_key]
         params: dict[str, float] = {}
         for key, widget in self._param_widgets.items():
-            params[key] = float(widget.value())  # type: ignore[attr-defined]
+            params[key] = float(widget.value())
 
         name = self.create_name.text().strip() or spec.label.lower().replace(" ", "_")
         try:
@@ -361,7 +338,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(self.name_label)
 
         note = QtWidgets.QLabel(
-            "Property stack — not a geometry modifier stack.\n"
+            "Property stack â€” not a geometry modifier stack.\n"
             "Geometry is rigid (specification section 1.1)."
         )
         from xraysim.gui.theme import set_label_role
@@ -372,10 +349,26 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(note)
 
         # --- Transform ---
+        # X/Y/Z are tinted in the same red/green/blue as the transform gizmo axes, so the
+        # field being typed into and the handle just dragged are recognisably one axis.
+        from xraysim.gui.theme import current_colors
+
+        axis_colors = [current_colors()[f"axis_{a}"] for a in "xyz"]
         self.transform_rollout = Rollout("Transform")
-        self.pos_spins = [_spin(-1e5, 1e5, 1.0, 2) for _ in range(3)]
-        self.rot_spins = [_spin(-360.0, 360.0, 1.0, 2) for _ in range(3)]
-        self.scale_spins = [_spin(0.001, 1000.0, 0.01, 3) for _ in range(3)]
+        self.pos_spins = [
+            NumericField(minimum=-1e5, maximum=1e5, step=1.0, decimals=2, unit="mm",
+                         axis_color=c)
+            for c in axis_colors
+        ]
+        self.rot_spins = [
+            AngleField(normalise="free", minimum=-360.0, maximum=360.0, axis_color=c)
+            for c in axis_colors
+        ]
+        self.scale_spins = [
+            NumericField(minimum=0.001, maximum=1000.0, step=0.01, decimals=3,
+                         default=1.0, axis_color=c)
+            for c in axis_colors
+        ]
 
         # A grid rather than three independent rows: X, Y and Z line up in columns of
         # equal width, and the whole block scales with the panel instead of overflowing it.
@@ -410,6 +403,8 @@ class CommandPanel(QtWidgets.QTabWidget):
             for column, spin in enumerate(spins):
                 grid.addWidget(spin, row, column + 1)
                 spin.valueChanged.connect(self._apply_transform)
+                # Section 4.4: a three-second scrub is one undo entry, not one per pixel.
+                bind_undo(spin, lambda: self.stack, f"Set {label.split(' ')[0]}")
         self.transform_rollout.add_section(grid_host)
         layout.addWidget(self.transform_rollout)
 
@@ -425,10 +420,9 @@ class CommandPanel(QtWidgets.QTabWidget):
 
         # --- Priority ---
         self.priority_rollout = Rollout("Priority")
-        self.priority_spin = QtWidgets.QSpinBox()
-        self.priority_spin.setRange(-1000, 1000)
-        self.priority_spin.setKeyboardTracking(False)
+        self.priority_spin = IntSpin(minimum=-1000, maximum=1000)
         self.priority_spin.valueChanged.connect(self._apply_priority)
+        bind_undo(self.priority_spin, lambda: self.stack, "Set Priority")
         self.priority_rollout.body.addRow("Overlap priority", self.priority_spin)
         hint = QtWidgets.QLabel(
             "Higher wins where objects overlap.\nNested anatomy needs no booleans."
@@ -484,14 +478,14 @@ class CommandPanel(QtWidgets.QTabWidget):
         snap = Rollout("Snapping")
         self.snap_check = QtWidgets.QCheckBox("Grid snap (S)")
         self.angle_snap_check = QtWidgets.QCheckBox("Angle snap (A)")
-        self.snap_step = _spin(0.01, 1000.0, 1.0, 2)
+        self.snap_step = _spin(0.01, 1000.0, 1.0, 2, unit="mm")
         self.snap_step.setValue(10.0)
-        self.angle_step = _spin(0.1, 90.0, 1.0, 1)
+        self.angle_step = _spin(0.1, 90.0, 1.0, 1, unit="deg")
         self.angle_step.setValue(5.0)
         snap.body.addRow(self.snap_check)
-        snap.body.addRow("Grid step (mm)", self.snap_step)
+        snap.body.addRow("Grid step", self.snap_step)
         snap.body.addRow(self.angle_snap_check)
-        snap.body.addRow("Angle step (deg)", self.angle_step)
+        snap.body.addRow("Angle step", self.angle_step)
         layout.addWidget(snap)
 
         layout.addStretch(1)
@@ -527,19 +521,21 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(preset_rollout)
 
         source_rollout = Rollout("Source")
-        self.kvp_spin = _spin(40.0, 150.0, 1.0, 1)
-        self.mas_spin = _spin(0.01, 1000.0, 0.5, 2)
-        self.al_spin = _spin(0.0, 20.0, 0.1, 2)
-        self.cu_spin = _spin(0.0, 5.0, 0.05, 3)
+        self.kvp_spin = _spin(40.0, 150.0, 1.0, 1, unit="kVp")
+        # mAs spans decades, so it scrubs logarithmically (section 4.3): the delta scales
+        # with the value, which is what makes 0.05 and 200 both reachable in one drag.
+        self.mas_spin = _spin(0.01, 1000.0, 0.02, 2, unit="mAs", logarithmic=True)
+        self.al_spin = _spin(0.0, 20.0, 0.1, 2, unit="mm")
+        self.cu_spin = _spin(0.0, 5.0, 0.05, 3, unit="mm")
         self.heel_check = QtWidgets.QCheckBox("Heel effect")
         self.heel_check.setChecked(True)
         self.focal_combo = QtWidgets.QComboBox()
         self.focal_combo.addItems(list(FOCAL_SPOT_PRESETS))
         for label, widget in (
-            ("kVp", self.kvp_spin),
-            ("mAs", self.mas_spin),
-            ("Inherent Al (mm)", self.al_spin),
-            ("Added Cu (mm)", self.cu_spin),
+            ("Tube voltage", self.kvp_spin),
+            ("Tube current-time", self.mas_spin),
+            ("Inherent Al", self.al_spin),
+            ("Added Cu", self.cu_spin),
             ("Focal spot", self.focal_combo),
         ):
             source_rollout.body.addRow(label, widget)
@@ -560,22 +556,22 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(quality_rollout)
 
         geometry_rollout = Rollout("Collimation / Geometry")
-        self.sid_spin = _spin(100.0, 5000.0, 10.0, 1)
+        self.sid_spin = _spin(100.0, 5000.0, 10.0, 1, unit="mm")
         self.sid_spin.setValue(1800.0)
         self.view_combo = QtWidgets.QComboBox()
         self.view_combo.addItems(["PA", "AP", "LATERAL", "RLAT", "AXIAL"])
-        self.field_w_spin = _spin(10.0, 1000.0, 10.0, 1)
-        self.field_h_spin = _spin(10.0, 1000.0, 10.0, 1)
+        self.field_w_spin = _spin(10.0, 1000.0, 10.0, 1, unit="mm")
+        self.field_h_spin = _spin(10.0, 1000.0, 10.0, 1, unit="mm")
         self.field_w_spin.setValue(350.0)
         self.field_h_spin.setValue(430.0)
         self.grid_combo = QtWidgets.QComboBox()
         self.grid_combo.addItems(list(GRID_PRESETS))
         place_button = QtWidgets.QPushButton("Place source and detector")
         place_button.clicked.connect(self._place_geometry)
-        geometry_rollout.body.addRow("SID (mm)", self.sid_spin)
+        geometry_rollout.body.addRow("SID", self.sid_spin)
         geometry_rollout.body.addRow("View", self.view_combo)
-        geometry_rollout.body.addRow("Field width (mm)", self.field_w_spin)
-        geometry_rollout.body.addRow("Field height (mm)", self.field_h_spin)
+        geometry_rollout.body.addRow("Field width", self.field_w_spin)
+        geometry_rollout.body.addRow("Field height", self.field_h_spin)
         geometry_rollout.body.addRow("Anti-scatter grid", self.grid_combo)
         geometry_rollout.body.addRow(place_button)
         self.sid_spin.valueChanged.connect(self._on_sid_changed)
@@ -593,10 +589,10 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(detector_rollout)
 
         exposure_rollout = Rollout("Exposure")
-        self.aec_spin = _spin(0.1, 50.0, 0.5, 2)
+        self.aec_spin = _spin(0.1, 50.0, 0.05, 2, unit="ÂµGy", logarithmic=True)
         self.aec_spin.setValue(2.5)
         self.aec_spin.setToolTip("Target detector air kerma for Auto Exposure (AEC)")
-        exposure_rollout.body.addRow("AEC target (µGy)", self.aec_spin)
+        exposure_rollout.body.addRow("AEC target", self.aec_spin)
         self.aec_spin.valueChanged.connect(self._mark_technique_custom)
         layout.addWidget(exposure_rollout)
 
@@ -616,13 +612,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.scatter_check.setToolTip(
             "Optional kernel-superposition scatter; approximate, not transport."
         )
-        self.subsamples_spin = QtWidgets.QSpinBox()
-        self.subsamples_spin.setRange(1, 4)
-        self.subsamples_spin.setValue(1)
+        self.subsamples_spin = IntSpin(minimum=1, maximum=4, value=1)
         self.subsamples_spin.setToolTip("NxN stratified pixel supersampling")
-        self.seed_spin = QtWidgets.QSpinBox()
-        self.seed_spin.setRange(0, 2_147_483_647)
-        self.seed_spin.setValue(0)
+        self.seed_spin = IntSpin(minimum=0, maximum=2_147_483_647, value=0)
         self.focal_mode_combo = QtWidgets.QComboBox()
         self.focal_mode_combo.addItems(["fast", "accurate"])
         render_button = QtWidgets.QPushButton("Render (full quality)")
@@ -773,11 +765,11 @@ class CommandPanel(QtWidgets.QTabWidget):
         )
         self.sceneEdited.emit()
 
-    def _apply_priority(self, value: int) -> None:
+    def _apply_priority(self, value: float) -> None:
         """Overlap priority."""
         if self._updating or not self.node_id:
             return
-        self.stack.execute(SetPriorityCommand(self.node_id, value))
+        self.stack.execute(SetPriorityCommand(self.node_id, round(value)))
         self.sceneEdited.emit()
 
     def _apply_flags(self) -> None:

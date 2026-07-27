@@ -435,6 +435,16 @@ class CommandStack:
         return True
 
     # ------------------------------------------------------------------ grouping
+    @property
+    def group_open(self) -> bool:
+        """True while a group is being collected.
+
+        Interactive widgets consult this before opening one: a spinner drag that starts
+        while a gizmo drag is still live must join the open group rather than raise, or a
+        stray mouse event turns into a crash instead of an extra undo entry.
+        """
+        return self._group is not None
+
     def begin_group(self, label: str) -> None:
         """Start coalescing commands into one undo entry (used during a drag)."""
         if self._group is not None:
