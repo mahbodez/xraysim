@@ -53,6 +53,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.scene = scene if scene is not None else _default_scene()
         self.stack = CommandStack(self.scene)
+        self.gl_environment: Any = None
 
         self.setWindowTitle("xraysim")
         self.resize(1600, 950)
@@ -173,6 +174,7 @@ class MainWindow(QtWidgets.QMainWindow):
         help_menu = self.menuBar().addMenu("&Help")
         self._action(help_menu, "&Shortcuts", None, self.show_shortcuts)
         self._action(help_menu, "&Limitations", None, self.show_limitations)
+        self._action(help_menu, "&Graphics diagnostics", None, self.show_gl_diagnostics)
 
     def _action(
         self, menu: QtWidgets.QMenu, text: str, shortcut: str | None, slot: Any
@@ -556,6 +558,33 @@ class MainWindow(QtWidgets.QMainWindow):
             "* Cosmetic post-processing is non-physical and appearance-only.\n\n"
             "See docs/limitations.md for the full list.",
         )
+
+    def show_gl_diagnostics(self) -> None:
+        """Report what the viewport and the X-ray renderer are actually running on.
+
+        The two are independent, and saying so plainly is the point: a broken 3D preview
+        does not mean a broken renderer.
+        """
+        from xraysim.render.backend import available_backends, get_backend
+
+        lines = []
+        if self.gl_environment is not None:
+            lines.append(self.gl_environment.describe())
+        if self.viewport.gl_available:
+            lines.append(f"3D viewport OpenGL: {self.viewport.renderer_name}")
+        else:
+            lines.append("3D viewport OpenGL: UNAVAILABLE")
+            lines.append(f"  {self.viewport._gl_error}")
+
+        backend = get_backend("auto")
+        lines += [
+            "",
+            "X-ray renderer (independent of OpenGL):",
+            f"  backend: {backend.name}",
+            f"  device:  {backend.device_description()}",
+            f"  available: {', '.join(available_backends())}",
+        ]
+        QtWidgets.QMessageBox.information(self, "Graphics diagnostics", "\n".join(lines))
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Shut the render thread down cleanly."""

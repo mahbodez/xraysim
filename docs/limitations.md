@@ -157,6 +157,18 @@ platform, and no amount of configuration changes that. If real-time on macOS bec
 important, the `Backend` protocol in `render/backend.py` is where a wgpu or Metal
 implementation would plug in.
 
+## 10a. The viewport and the renderer are independent
+
+The 3D preview uses OpenGL through `moderngl`. The X-ray renderer uses CUDA (or the CPU)
+through Warp and **never** touches OpenGL. A machine with a broken or software-only GL
+stack — WSL, a headless node with an X forward, a container — renders radiographs at full
+speed and full accuracy while the preview is slow or unavailable.
+
+Under WSLg specifically the viewport falls back to Mesa `llvmpipe` (software), because
+neither the d3d12 Gallium driver nor Zink is reachable through XWayland in that
+configuration. The preview draws only wireframes and a few shaded meshes, so this is not
+a practical limitation.
+
 ## 11. Measured performance against the section 13.1 targets
 
 Measured on an RTX 5070 Laptop GPU (8 GB, sm_120), two mesh objects of ~20k triangles,

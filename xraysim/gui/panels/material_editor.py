@@ -69,6 +69,8 @@ class MaterialEditor(QtWidgets.QWidget):
         self.table = QtWidgets.QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["Element", "Mass fraction"])
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setDefaultSectionSize(20)
+        self.table.setMinimumHeight(150)
         comp_layout.addWidget(self.table)
 
         density_row = QtWidgets.QHBoxLayout()

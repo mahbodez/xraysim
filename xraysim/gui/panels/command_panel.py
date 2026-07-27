@@ -23,7 +23,7 @@ from xraysim.core.commands import (
     TransformCommand,
 )
 from xraysim.core.events import ChangeKind
-from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode
+from xraysim.core.nodes import MeshNode
 from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz
 from xraysim.materials.presets import preset_names
 
@@ -344,9 +344,22 @@ class CommandPanel(QtWidgets.QTabWidget):
         node = self.scene.get(node_id) if node_id else None
         self._updating = True
         try:
+            property_rollouts = (
+                self.transform_rollout,
+                self.material_rollout,
+                self.priority_rollout,
+                self.flags_rollout,
+                self.health_rollout,
+            )
             if node is None:
+                # Hide the whole stack rather than leaving the last selection's values
+                # on screen, which reads as "these apply to nothing in particular".
                 self.name_label.setText("(no selection)")
+                for rollout in property_rollouts:
+                    rollout.setVisible(False)
                 return
+            for rollout in property_rollouts:
+                rollout.setVisible(True)
             self.name_label.setText(f"{node.name}  [{node.kind.value}]")
 
             t = node.transform
@@ -379,9 +392,7 @@ class CommandPanel(QtWidgets.QTabWidget):
                 self.health_label.setText(health.summary())
                 self.health_label.setStyleSheet(f"color: {colour}; font-size: 11px;")
 
-            self.transform_rollout.setVisible(
-                not isinstance(node, (SourceNode, DetectorNode)) or True
-            )
+
         finally:
             self._updating = False
 

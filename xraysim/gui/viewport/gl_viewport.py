@@ -25,6 +25,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from xraysim.core.logging_config import get_logger
 from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode, VolumeNode
+from xraysim.gui.glsetup import GL_LIBRARY_CANDIDATES
 from xraysim.gui.viewport.camera import Camera
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -154,6 +155,9 @@ class GLViewport(QOpenGLWidget):
         self._image_texture: Any = None
         self._image_vao: Any = None
         self._xray_image: NDArray[np.float64] | None = None
+        self._gl_error: str | None = None
+        self._qt_fbo: Any = None
+        self.renderer_name: str = ""
 
         self._last_pos = QtCore.QPointF()
         self._dragging = False
@@ -165,24 +169,105 @@ class GLViewport(QOpenGLWidget):
         self.setMinimumSize(320, 240)
 
     # ------------------------------------------------------------------ GL setup
-    def initializeGL(self) -> None:
-        """Create the moderngl context and compile shaders."""
+    def _create_context(self) -> Any:
+        """Create a moderngl context, naming the GL library explicitly if needed.
+
+        ``moderngl`` dlopens the *unversioned* ``libGL.so``, which only ships with the
+        ``-dev`` package; ``libGL.so.1`` is the one that is actually installed almost
+        everywhere. Trying the candidates in order turns a hard failure into a non-event
+        on a stock system.
+        """
         import moderngl
 
-        self._ctx = moderngl.create_context()
-        self._ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
-        self._prog = self._ctx.program(
-            vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER
+        errors: list[str] = []
+        for libgl in (None, *GL_LIBRARY_CANDIDATES):
+            try:
+                if libgl is None:
+                    return moderngl.create_context()
+                return moderngl.create_context(libgl=libgl)
+            except Exception as exc:
+                errors.append(f"{libgl or 'default'}: {exc}")
+        raise RuntimeError(" | ".join(errors))
+
+    def initializeGL(self) -> None:
+        """Create the moderngl context and compile shaders.
+
+        A failure here must never leave a silently blank widget: Qt swallows exceptions
+        raised from ``initializeGL``, and the user is left with an empty panel and a
+        wall of unrelated ``libEGL`` warnings. The error is captured and painted instead.
+        """
+        import moderngl
+
+        try:
+            self._ctx = self._create_context()
+            self._ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
+            self._prog = self._ctx.program(
+                vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER
+            )
+            self._flat = self._ctx.program(
+                vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT
+            )
+            self._image_prog = self._ctx.program(
+                vertex_shader=IMAGE_VERTEX, fragment_shader=IMAGE_FRAGMENT
+            )
+            self._build_grid()
+            self._build_image_quad()
+        except Exception as exc:
+            self._ctx = None
+            self._gl_error = str(exc)
+            logger.error(
+                "viewport OpenGL unavailable: %s\n"
+                "The X-ray renderer is unaffected -- it runs on CUDA/CPU, not OpenGL. "
+                "Only the 3D preview is disabled. See docs/limitations.md.",
+                exc,
+            )
+            self.statusMessage.emit("3D viewport unavailable (see Log)")
+            return
+
+        self.renderer_name = str(self._ctx.info.get("GL_RENDERER", "unknown"))
+        logger.info(
+            "viewport GL: %s | %s", self.renderer_name, self._ctx.info.get("GL_VERSION", "?")
         )
-        self._flat = self._ctx.program(
-            vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT
+
+    def _paint_gl_error(self) -> None:
+        """Paint an explanation over the viewport when there is no GL context.
+
+        Uses QPainter, which needs no GL context of its own, so this works precisely in
+        the situation where everything else does not.
+        """
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), QtGui.QColor("#241f1f"))
+        painter.setPen(QtGui.QColor("#d95c4a"))
+        font = painter.font()
+        font.setPointSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(
+            self.rect().adjusted(24, 24, -24, -24),
+            int(QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft),
+            "3D viewport unavailable: no OpenGL context.",
         )
-        self._image_prog = self._ctx.program(
-            vertex_shader=IMAGE_VERTEX, fragment_shader=IMAGE_FRAGMENT
+        font.setBold(False)
+        font.setPointSize(9)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor("#c8c8c8"))
+        detail = (
+            f"{self._gl_error or 'unknown error'}\n\n"
+            "The X-ray renderer is NOT affected: it runs on CUDA (or the CPU), not on\n"
+            "OpenGL. Rendering, the API and batch generation all work normally --\n"
+            "use the X-ray Render View dock (F9) instead of the 3D preview.\n\n"
+            "Common fixes on Linux / WSL:\n"
+            "  - install the Qt xcb dependency:  sudo apt install libxcb-cursor0\n"
+            "  - install the GL dev symlink:     sudo apt install libgl-dev\n"
+            "  - force software rendering:       LIBGL_ALWAYS_SOFTWARE=1 xraysim-gui\n"
+            "  - force the X11 backend:          QT_QPA_PLATFORM=xcb xraysim-gui"
         )
-        self._build_grid()
-        self._build_image_quad()
-        logger.info("viewport GL: %s", self._ctx.info.get("GL_RENDERER", "unknown"))
+        painter.drawText(
+            self.rect().adjusted(24, 56, -24, -24),
+            int(QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft),
+            detail,
+        )
+        painter.end()
 
     def _build_grid(self) -> None:
         """Construction grid on the LPS XY plane, with highlighted axes."""
@@ -251,16 +336,32 @@ class GLViewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ painting
     def resizeGL(self, w: int, h: int) -> None:
-        """Handle viewport resize."""
+        """Handle viewport resize.
+
+        Qt recreates its framebuffer object on resize, so the cached handle is dropped
+        and re-detected on the next paint.
+        """
+        self._qt_fbo = None
         if self._ctx is not None:
-            self._ctx.viewport = (0, 0, max(w, 1), max(h, 1))
+            ratio = self.devicePixelRatioF()
+            self._ctx.viewport = (0, 0, max(int(w * ratio), 1), max(int(h * ratio), 1))
 
     def paintGL(self) -> None:
-        """Draw one frame."""
+        """Draw one frame, or the reason there is no frame."""
         import moderngl
 
         if self._ctx is None:
+            self._paint_gl_error()
             return
+
+        # A QOpenGLWidget does NOT render into the default framebuffer: Qt gives each
+        # widget its own FBO and composites them. moderngl defaults to framebuffer 0, so
+        # without this every draw call lands somewhere Qt never shows and the viewport is
+        # simply black -- with no error anywhere, because nothing actually failed.
+        if self._qt_fbo is None:
+            self._qt_fbo = self._ctx.detect_framebuffer(self.defaultFramebufferObject())
+        self._qt_fbo.use()
+
         self._ctx.clear(0.16, 0.16, 0.17, 1.0)
 
         if self.shading is ShadingMode.XRAY:
@@ -455,6 +556,11 @@ class GLViewport(QOpenGLWidget):
         self._ctx.enable(moderngl.DEPTH_TEST)
         vbo.release()
 
+    @property
+    def gl_available(self) -> bool:
+        """True when a GL context was created successfully."""
+        return self._ctx is not None
+
     def set_xray_image(self, image: NDArray[np.float64]) -> None:
         """Supply the latest X-ray render for ActiveShade mode."""
         self._xray_image = np.asarray(image, dtype=np.float64)
@@ -462,7 +568,7 @@ class GLViewport(QOpenGLWidget):
 
     def _draw_xray(self) -> None:
         """Blit the X-ray render as a full-screen textured quad."""
-        if self._xray_image is None:
+        if self._xray_image is None or self._ctx is None:
             return
         img = self._xray_image
         lo, hi = float(img.min()), float(img.max())

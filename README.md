@@ -124,6 +124,26 @@ view, and X-ray as a viewport shading mode (ActiveShade).
 Docks: Scene Explorer, Material Editor (with log-log μ(E) plots and the source spectrum
 overlaid), X-ray Render View, Mesh Health, Log.
 
+### If the 3D viewport is blank (Linux / WSL)
+
+`xraysim-gui` configures the graphics stack itself and should just work. If the viewport
+still reports that it is unavailable, it says so *in the viewport* along with the fix —
+and note that **the X-ray renderer is unaffected**: it runs on CUDA or the CPU, never on
+OpenGL, so rendering, the API and batch generation all keep working. `Help > Graphics
+diagnostics` shows what each half is running on.
+
+The usual causes, in order:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `libGL.so: cannot open shared object file` | `moderngl` dlopens the unversioned name, which only the dev package ships | handled automatically (falls back to `libGL.so.1`), or `sudo apt install libgl-dev` |
+| `glXGetCurrentContext: cannot detect OpenGL context` | Qt is on Wayland/EGL, `moderngl` detects GLX | handled automatically (switches to the `xcb`/XWayland plugin) |
+| `Could not load the Qt platform plugin "xcb"` | `libxcb-cursor.so.0` missing | `sudo apt install libxcb-cursor0`, or `conda install -c conda-forge xcb-util-cursor` |
+| `libEGL warning: ... ZINK: failed to choose pdev` | noise from Mesa probing a Vulkan driver that is not configured | harmless; ignore |
+
+Under WSLg the viewport runs on Mesa's `llvmpipe` software rasteriser. That is fine — the
+preview draws a handful of shaded meshes — and it does not affect X-ray render speed.
+
 ## Batch generation
 
 Deterministic given a seed, resumable, with a manifest CSV and a full JSON sidecar per
