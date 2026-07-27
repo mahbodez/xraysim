@@ -79,6 +79,7 @@ S / A                Toggle snap / angle snap
 G                    Toggle grid
 F3 / F4              Wireframe / edged faces
 T / L / F / P        Top / Left / Front / Perspective
+U                    Orthographic projection
 Ctrl+Z / Ctrl+Y      Undo / Redo
 Space                Lock selection
 F9 / F10             Render / ActiveShade"""
@@ -224,6 +225,9 @@ class MainWindow(QtWidgets.QMainWindow):
             view_menu.addAction(
                 self._action(view_menu, label, key, lambda _=False, n=name: self.set_view(n))
             )
+        self._action(
+            view_menu, "&Orthographic", "U", lambda: self.viewport.set_projection(True)
+        )
         view_menu.addSeparator()
         self._action(view_menu, "Zoom &Extents", "Z", lambda: self.viewport.zoom_extents(True))
         view_menu.addSeparator()
@@ -579,6 +583,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             entry = views.addAction(label)
             entry.triggered.connect(lambda _=False, n=name: self.set_view(n))
+        ortho = views.addAction("Orthographic\tU")
+        ortho.triggered.connect(lambda: self.viewport.set_projection(True))
         views.addSeparator()
         extents = views.addAction("Zoom Extents All\tCtrl+Shift+Z")
         extents.triggered.connect(lambda: self.viewport.zoom_extents(all_objects=True))
@@ -666,8 +672,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_view(self, name: str) -> None:
         """Standard camera views."""
-        self.viewport.camera.set_standard_view(name)
-        self.viewport.update()
+        self.viewport.apply_standard_view(name)
 
     def set_theme(self, theme_id: str) -> None:
         """Apply a UI theme immediately and remember it for the next launch."""

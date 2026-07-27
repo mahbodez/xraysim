@@ -68,6 +68,47 @@ class TestCreateTab:
         assert isinstance(node, MeshNode) and node.vertices.size
 
 
+class TestViewportProjection:
+    """Perspective / orthographic control on the viewport."""
+
+    def test_combo_switches_projection(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        viewport = window.viewport
+        assert viewport.camera.orthographic is False
+        viewport._projection_combo.setCurrentIndex(1)
+        qapp.processEvents()
+        assert viewport.camera.orthographic is True
+        assert viewport._projection_combo.currentText() == "Orthographic"
+        viewport._projection_combo.setCurrentIndex(0)
+        qapp.processEvents()
+        assert viewport.camera.orthographic is False
+
+    def test_u_activates_orthographic(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        viewport = window.viewport
+        viewport.set_projection(False)
+        qapp.processEvents()
+        viewport.setFocus()
+        send_key(viewport, QtCore.Qt.Key.Key_U)
+        assert viewport.camera.orthographic is True
+        assert viewport._projection_combo.currentText() == "Orthographic"
+
+    def test_standard_views_sync_the_combo(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        viewport = window.viewport
+        window.set_view("top")
+        qapp.processEvents()
+        assert viewport.camera.orthographic is True
+        assert viewport._projection_combo.currentText() == "Orthographic"
+        window.set_view("perspective")
+        qapp.processEvents()
+        assert viewport.camera.orthographic is False
+        assert viewport._projection_combo.currentText() == "Perspective"
+
+
 class TestVolumeImport:
     """The Import Volume action, which had no coverage when it was silently broken."""
 

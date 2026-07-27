@@ -199,6 +199,17 @@ class GLViewport(QOpenGLWidget):
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(320, 240)
 
+        self._projection_combo = QtWidgets.QComboBox(self)
+        self._projection_combo.addItem("Perspective", False)
+        self._projection_combo.addItem("Orthographic", True)
+        self._projection_combo.setFixedWidth(118)
+        self._projection_combo.setToolTip("Camera projection (U activates Orthographic)")
+        self._projection_combo.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._projection_combo.currentIndexChanged.connect(self._on_projection_combo)
+        self._projection_combo.move(8, 8)
+        self._projection_combo.raise_()
+        self._sync_projection_combo()
+
     # ------------------------------------------------------------------ modes
     @property
     def gizmo_mode(self) -> str:
@@ -217,6 +228,39 @@ class GLViewport(QOpenGLWidget):
     @gizmo_space.setter
     def gizmo_space(self, space: str) -> None:
         self.gizmo.space = space
+
+    def set_projection(self, orthographic: bool) -> None:
+        """Switch between perspective and orthographic projection without moving the camera."""
+        if self.camera.orthographic == orthographic:
+            self._sync_projection_combo()
+            return
+        self.camera.orthographic = bool(orthographic)
+        self._sync_projection_combo()
+        kind = "Orthographic" if self.camera.orthographic else "Perspective"
+        self.statusMessage.emit(f"Projection: {kind}")
+        self.cameraChanged.emit()
+        self.update()
+
+    def apply_standard_view(self, name: str) -> None:
+        """Named camera view (T/L/F/P); syncs the projection combo with Max-style defaults."""
+        self.camera.set_standard_view(name)
+        self._sync_projection_combo()
+        self.cameraChanged.emit()
+        self.update()
+
+    def _on_projection_combo(self, index: int) -> None:
+        """User picked Perspective / Orthographic from the corner control."""
+        orthographic = bool(self._projection_combo.itemData(index))
+        self.set_projection(orthographic)
+
+    def _sync_projection_combo(self) -> None:
+        """Keep the corner combo aligned with ``camera.orthographic``."""
+        want = 1 if self.camera.orthographic else 0
+        if self._projection_combo.currentIndex() == want:
+            return
+        self._projection_combo.blockSignals(True)
+        self._projection_combo.setCurrentIndex(want)
+        self._projection_combo.blockSignals(False)
 
     # ------------------------------------------------------------------ GL setup
     def _create_context(self) -> Any:
@@ -902,13 +946,20 @@ class GLViewport(QOpenGLWidget):
         elif key == QtCore.Qt.Key.Key_F4:
             self.edged_faces = not self.edged_faces
         elif key == QtCore.Qt.Key.Key_T:
-            self.camera.set_standard_view("top")
+            self.apply_standard_view("top")
+            return
         elif key == QtCore.Qt.Key.Key_L:
-            self.camera.set_standard_view("left")
+            self.apply_standard_view("left")
+            return
         elif key == QtCore.Qt.Key.Key_F:
-            self.camera.set_standard_view("front")
+            self.apply_standard_view("front")
+            return
         elif key == QtCore.Qt.Key.Key_P:
-            self.camera.set_standard_view("perspective")
+            self.apply_standard_view("perspective")
+            return
+        elif key == QtCore.Qt.Key.Key_U:
+            self.set_projection(True)
+            return
         else:
             super().keyPressEvent(event)
             return
