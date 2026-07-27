@@ -135,6 +135,21 @@ class Camera:
         m[3, 2] = -1.0
         return m
 
+    def world_per_pixel(self, point: NDArray[np.float64], viewport_height: int) -> float:
+        """World millimetres spanned by one vertical pixel at ``point``.
+
+        The conversion every screen-space-sized overlay needs -- gizmo handles, pivot
+        tripods, outline widths -- so that they keep a constant apparent size at any zoom
+        and under either projection.
+        """
+        half = math.tan(math.radians(self.fov_y_deg) * 0.5)
+        if self.orthographic:
+            depth = self.distance
+        else:
+            offset = np.asarray(point, dtype=np.float64) - self.eye
+            depth = max(float(offset @ self.forward), 1e-3)
+        return 2.0 * depth * half / max(int(viewport_height), 1)
+
     def view_projection(self, aspect: float) -> NDArray[np.float64]:
         """Combined world-to-clip matrix."""
         return self.projection_matrix(aspect) @ self.view_matrix()

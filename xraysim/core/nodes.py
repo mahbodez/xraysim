@@ -58,6 +58,22 @@ class Node:
     name: str
     node_id: str = field(default_factory=new_node_id)
     transform: Transform = field(default_factory=Transform)
+    """The geometry's object-to-world transform, ``M_geom`` (spec v2 section 7.1).
+
+    Unchanged in meaning from before pivots existed, which is deliberate: the renderer,
+    the render cache, the AOVs and the scene file all consume this, and none of them needs
+    to know a pivot exists.
+    """
+
+    pivot_offset: Transform = field(default_factory=Transform)
+    """``P_offset``: the rigid transform from the pivot frame to the geometry frame.
+
+    ``M_geom = M_pivot . P_offset . S``. Identity means "pivot at the object's origin",
+    which is what every scene written before pivots existed loads with, and what makes
+    those scenes render identically. Always rigid -- see
+    :mod:`xraysim.core.pivot` for why a scaled pivot offset would shear the geometry.
+    """
+
     visible: bool = True
     """Hidden nodes are skipped by the X-ray renderer *and* the viewport."""
 
@@ -94,11 +110,29 @@ class Node:
         world = corners @ self.transform.matrix()[:3, :3].T + self.transform.translation
         return world.min(axis=0), world.max(axis=0)
 
+    def bounds_world_exact(self) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """The *tight* world AABB of the actual geometry (spec v2 section 8.1).
+
+        For a rotated object the world AABB of the transformed local AABB corners is a
+        strict over-estimate of the true world AABB. Alignment computed from the loose box
+        visibly mis-places rotated anatomy, so alignment uses this and viewport culling
+        uses :meth:`bounds_world`. Subclasses whose geometry *is* a box -- volumes,
+        detector panels -- inherit the corner computation, for which it is exact.
+        """
+        return self.bounds_world()
+
     @property
     def center_world(self) -> NDArray[np.float64]:
         """Centre of the world-space bounding box."""
         lo, hi = self.bounds_world()
         return 0.5 * (lo + hi)
+
+    @property
+    def pivot_world_position(self) -> NDArray[np.float64]:
+        """World position of the pivot frame's origin."""
+        from xraysim.core.pivot import pivot_world
+
+        return pivot_world(self).translation
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-friendly representation (subclasses extend this)."""
@@ -107,6 +141,7 @@ class Node:
             "name": self.name,
             "node_id": self.node_id,
             "transform": self.transform.to_dict(),
+            "pivot_offset": self.pivot_offset.to_dict(),
             "visible": self.visible,
             "renderable": self.renderable,
             "priority": self.priority,
@@ -166,6 +201,16 @@ class MeshNode(Node):
             self.vertices.min(axis=0).astype(np.float64),
             self.vertices.max(axis=0).astype(np.float64),
         )
+
+    def bounds_world_exact(self) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Tight world AABB from the transformed vertices (section 8.1)."""
+        if self.vertices.size == 0:
+            return self.transform.translation.copy(), self.transform.translation.copy()
+        world = (
+            self.vertices.astype(np.float64) @ self.transform.matrix()[:3, :3].T
+            + self.transform.translation
+        )
+        return world.min(axis=0), world.max(axis=0)
 
     def to_dict(self) -> dict[str, Any]:
         """Scene-file record; geometry is referenced by path, never inlined."""

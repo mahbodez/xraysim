@@ -136,6 +136,7 @@ class _CommonNodeFields:
     name: str
     node_id: str
     transform: Transform
+    pivot_offset: Transform
     visible: bool
     renderable: bool
     priority: int
@@ -143,11 +144,19 @@ class _CommonNodeFields:
 
     @classmethod
     def parse(cls, record: dict[str, Any], transform: Transform) -> _CommonNodeFields:
-        """Extract the shared fields from a node record."""
+        """Extract the shared fields from a node record.
+
+        A scene file written before pivots existed has no ``pivot_offset``; it loads with
+        the identity, which is exactly "pivot at the object's origin" and renders
+        identically (spec v2 section 7.1).
+        """
+        pivot_record = record.get("pivot_offset")
+        pivot = Transform.from_dict(pivot_record) if pivot_record else Transform()
         return cls(
             name=str(record.get("name", "node")),
             node_id=str(record.get("node_id")),
             transform=transform,
+            pivot_offset=pivot,
             visible=bool(record.get("visible", True)),
             renderable=bool(record.get("renderable", True)),
             priority=int(record.get("priority", 0)),
@@ -159,6 +168,7 @@ class _CommonNodeFields:
         node.name = self.name
         node.node_id = self.node_id
         node.transform = self.transform
+        node.pivot_offset = self.pivot_offset
         node.visible = self.visible
         node.renderable = self.renderable
         node.priority = self.priority

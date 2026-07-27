@@ -42,10 +42,13 @@ from xraysim.core.commands import (
 from xraysim.core.events import ChangeKind
 from xraysim.core.logging_config import get_logger
 from xraysim.core.nodes import DetectorNode, MeshNode, Node, SourceNode, new_node_id
+from xraysim.core.pivot import PivotMode
 from xraysim.core.scene import Scene
 from xraysim.core.serialize import load_scene, save_scene
 from xraysim.geometry.primitives import PRIMITIVES
+from xraysim.gui.dialogs.align import AlignDialog, RadiographicSetupPanel
 from xraysim.gui.panels.command_panel import CommandPanel
+from xraysim.gui.panels.hierarchy import HierarchyPanel
 from xraysim.gui.panels.material_editor import MaterialEditor
 from xraysim.gui.panels.render_view import LogPanel, MeshHealthPanel, RenderView
 from xraysim.gui.panels.scene_explorer import SceneExplorer
@@ -92,6 +95,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(self.viewport)
 
         self.command_panel = CommandPanel(self.scene, self.stack)
+        self.hierarchy_panel = HierarchyPanel(self.scene, self.stack)
+        self.radiographic_panel = RadiographicSetupPanel(self.scene, self.stack)
+        self.align_dialog: AlignDialog | None = None
         self.scene_explorer = SceneExplorer(self.scene, self.stack)
         self.material_editor = MaterialEditor(self.scene, self.stack)
         self.render_view = RenderView()
@@ -133,6 +139,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, right)
         self.dock_command = right
 
+        hierarchy = QtWidgets.QDockWidget("Hierarchy (Pivot)", self)
+        self.hierarchy_panel.setSizePolicy(expanding)
+        hierarchy.setWidget(self.hierarchy_panel)
+        hierarchy.setMinimumWidth(300)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, hierarchy)
+        self.dock_hierarchy = hierarchy
+
+        radiographic = QtWidgets.QDockWidget("Radiographic Setup", self)
+        self.radiographic_panel.setSizePolicy(expanding)
+        radiographic.setWidget(self.radiographic_panel)
+        radiographic.setMinimumWidth(300)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, radiographic)
+        self.dock_radiographic = radiographic
+
         explorer = QtWidgets.QDockWidget("Scene Explorer", self)
         self.scene_explorer.setSizePolicy(expanding)
         explorer.setWidget(self.scene_explorer)
@@ -164,13 +184,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dock_log = log
 
         for dock in (
-            right, explorer, materials, render, health, log,
+            right, hierarchy, radiographic, explorer, materials, render, health, log,
         ):
             dock.setSizePolicy(expanding)
 
         self.tabifyDockWidget(health, log)
         self.tabifyDockWidget(render, health)
         render.raise_()
+        # The pivot and radiographic panels share the command panel's column: they are
+        # used in the same breath as the Modify tab, not alongside it.
+        self.tabifyDockWidget(right, hierarchy)
+        self.tabifyDockWidget(hierarchy, radiographic)
+        right.raise_()
         self.splitDockWidget(explorer, materials, QtCore.Qt.Orientation.Vertical)
 
     def _build_menus(self) -> None:
@@ -250,8 +275,43 @@ class MainWindow(QtWidgets.QMainWindow):
         for dock in (
             self.dock_explorer, self.dock_materials, self.dock_render,
             self.dock_health, self.dock_log, self.dock_command,
+            self.dock_hierarchy, self.dock_radiographic,
         ):
             view_menu.addAction(dock.toggleViewAction())
+
+        align_menu = self.menuBar().addMenu("&Align")
+        self._action(align_menu, "&Align Objects...", "align.dialog", self.show_align_dialog)
+        self._action(align_menu, "&Quick Align", "align.quick", self.quick_align)
+        self._action(align_menu, "Align to &View", "align.to_view", self.align_to_view)
+        self._action(
+            align_menu, "&Snap to Ground", "align.snap_to_ground",
+            self.radiographic_panel.apply_snap_to_ground,
+        )
+        align_menu.addSeparator()
+        self._action(
+            align_menu, "&Radiographic Setup", "align.radiographic_setup",
+            lambda: (self.dock_radiographic.show(), self.dock_radiographic.raise_()),
+        )
+        align_menu.addSeparator()
+        pivot_menu = align_menu.addMenu("&Pivot")
+        for mode, action_id in (
+            (PivotMode.AFFECT_PIVOT, "pivot.affect_pivot"),
+            (PivotMode.AFFECT_OBJECT, "pivot.affect_object"),
+            (PivotMode.AFFECT_HIERARCHY, "pivot.affect_hierarchy"),
+        ):
+            self._action(
+                pivot_menu, mode.label.title(), action_id,
+                lambda _=False, m=mode: self.toggle_pivot_mode(m),
+            )
+        pivot_menu.addSeparator()
+        self._action(
+            pivot_menu, "Centre Pivot to Object", "pivot.center_to_object",
+            lambda: self.hierarchy_panel.run_operation("center_bbox"),
+        )
+        self._action(
+            pivot_menu, "Pivot to Beam Isocenter", "pivot.to_isocenter",
+            lambda: self.hierarchy_panel.run_operation("isocenter"),
+        )
 
         render_menu = self.menuBar().addMenu("&Render")
         self._action(render_menu, "&Render Now", "render.now", self.render_now)
@@ -372,6 +432,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """Wire signals between panels."""
         self.viewport.selectionChanged.connect(self.on_selection)
         self.viewport.transformDragFinished.connect(self.on_transform_drag)
+        self.viewport.pivotDragFinished.connect(self.on_pivot_drag)
+        self.viewport.objectDragFinished.connect(self.on_object_only_drag)
         self.viewport.transformChanging.connect(self.on_transform_changing)
         self.viewport.statusMessage.connect(self.status_message.setText)
         self.viewport.cameraChanged.connect(self._update_status)
@@ -387,6 +449,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene_explorer.materialDropped.connect(self.assign_material)
         self.scene_explorer.deleteRequested.connect(self.delete_selected)
         self.scene_explorer.renameRequested.connect(self.rename_selected)
+
+        self.hierarchy_panel.pivotModeChanged.connect(self._on_pivot_mode_changed)
+        self.hierarchy_panel.sceneEdited.connect(self.on_scene_edited)
+        self.radiographic_panel.sceneEdited.connect(self.on_scene_edited)
 
         self.command_panel.renderRequested.connect(self.render_now)
         self.command_panel.sceneEdited.connect(self.on_scene_edited)
@@ -416,6 +482,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.selected_id = node_id or None
         self.scene_explorer.select(node_id)
         self.command_panel.set_node(node_id or None)
+        self.hierarchy_panel.set_node(node_id or None)
+        self.radiographic_panel.set_node(node_id or None)
         node = self.scene.get(node_id) if node_id else None
         if isinstance(node, MeshNode):
             self.material_editor.select_material(
@@ -440,6 +508,79 @@ class MainWindow(QtWidgets.QMainWindow):
         self.command_panel.set_node(node_id)
         self.on_scene_edited()
 
+    def _on_pivot_mode_changed(self, mode: PivotMode) -> None:
+        """The Hierarchy panel changed mode; tell the viewport."""
+        self.viewport.set_pivot_mode(mode)
+
+    def toggle_pivot_mode(self, mode: PivotMode) -> None:
+        """Enter a pivot mode, or leave it if it is already active."""
+        target = PivotMode.NORMAL if self.viewport.pivot_mode is mode else mode
+        self.viewport.set_pivot_mode(target)
+        self.hierarchy_panel.set_mode(target)
+        if target is not PivotMode.NORMAL:
+            self.dock_hierarchy.show()
+            self.dock_hierarchy.raise_()
+
+    def show_align_dialog(self) -> None:
+        """Alt+A: the Align Objects dialog, with live preview (spec v2 section 8.1)."""
+        node = self.selected_node()
+        if node is None:
+            QtWidgets.QMessageBox.information(
+                self, "Nothing to align", "Select the object to move first."
+            )
+            return
+        if self.align_dialog is not None:
+            self.align_dialog.close()
+        self.align_dialog = AlignDialog(self.scene, self.stack, [node.node_id], self)
+        self.align_dialog.applied.connect(self.on_scene_edited)
+        self.align_dialog.finished.connect(lambda _r: self.on_scene_edited())
+        self.align_dialog.show()
+
+    def quick_align(self) -> None:
+        """Shift+A: snap the selection's pivot onto another object's pivot."""
+        node = self.selected_node()
+        if node is None:
+            return
+        others = [n for n in self.scene if n.node_id != node.node_id]
+        if not others:
+            return
+        name, ok = QtWidgets.QInputDialog.getItem(
+            self, "Quick align", "Align to:", [n.name for n in others], 0, False
+        )
+        if not ok:
+            return
+        target = next((n for n in others if n.name == name), None)
+        if target is not None:
+            self.radiographic_panel.set_node(node.node_id)
+            self.radiographic_panel.apply_quick_align(target)
+
+    def align_to_view(self) -> None:
+        """Point the selected object's local +Z along the current view direction."""
+        from xraysim.core.align import align_to_view
+
+        node = self.selected_node()
+        if node is None:
+            return
+        transform = align_to_view(node, self.viewport.camera.forward, self.viewport.camera.up)
+        self.stack.execute(TransformCommand(node.node_id, transform))
+        self.on_scene_edited()
+
+    def on_pivot_drag(self, node_id: str, pivot: Any) -> None:
+        """Commit an "Affect Pivot Only" drag (spec v2 section 7.3)."""
+        from xraysim.core.commands import SetPivotCommand
+
+        self.stack.execute(SetPivotCommand(node_id, pivot))
+        self.command_panel.set_node(node_id)
+        self.on_scene_edited()
+
+    def on_object_only_drag(self, node_id: str, transform: Any, offset: Any) -> None:
+        """Commit an "Affect Object Only" drag: geometry moves, pivot stays."""
+        from xraysim.core.commands import SetPivotOffsetCommand
+
+        self.stack.execute(SetPivotOffsetCommand(node_id, transform, offset))
+        self.command_panel.set_node(node_id)
+        self.on_scene_edited()
+
     def on_transform_changing(self, node_id: str) -> None:
         """Live feedback during a drag: numeric readout and ActiveShade preview."""
         self.command_panel.set_node(node_id)
@@ -451,6 +592,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene_explorer.refresh()
         self.mesh_health.refresh()
         self.material_editor.refresh()
+        self.hierarchy_panel.refresh()
+        self.radiographic_panel.refresh()
         self.viewport.invalidate_mesh_cache()
         self.viewport.update()
         self._update_status()
@@ -770,6 +913,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mesh_health.scene = scene
         self.command_panel.scene = scene
         self.command_panel.stack = self.stack
+        self.hierarchy_panel.bind(scene, self.stack)
+        self.radiographic_panel.bind(scene, self.stack)
+        if self.align_dialog is not None:
+            self.align_dialog.close()
+            self.align_dialog = None
 
         self.renderer = self._make_renderer(scene)
         self.renderer.start()

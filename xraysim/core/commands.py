@@ -40,6 +40,8 @@ __all__ = [
     "RemoveNodeCommand",
     "SetAttributeCommand",
     "SetMaterialCommand",
+    "SetPivotCommand",
+    "SetPivotOffsetCommand",
     "SetPriorityCommand",
     "SetVisibilityCommand",
     "TransformCommand",
@@ -101,6 +103,100 @@ class TransformCommand:
     def label(self) -> str:
         """Undo-menu label."""
         return "Transform"
+
+
+@dataclass
+class SetPivotCommand:
+    """Move a node's pivot frame without moving its geometry (spec v2 section 7).
+
+    Takes a target pivot frame in world space and stores the ``P_offset`` that realises
+    it. ``node.transform`` is deliberately untouched: the whole invariant of section 7.1 is
+    that a pivot edit leaves the geometry exactly where it was, and in this storage that
+    is enforced structurally rather than by arithmetic that has to come out even.
+    """
+
+    node_id: str
+    pivot_world: Transform
+    _old_offset: Transform | None = field(default=None, repr=False)
+    label_text: str = "Move Pivot"
+
+    def do(self, scene: Scene) -> None:
+        """Store the offset that places the pivot at the requested world frame."""
+        from xraysim.core.events import ChangeKind, SceneChanged
+        from xraysim.core.pivot import set_pivot_world
+
+        node = scene[self.node_id]
+        if self._old_offset is None:
+            self._old_offset = node.pivot_offset.copy()
+        node.pivot_offset = set_pivot_world(node, self.pivot_world)
+        # A pivot move changes no geometry, so it must not dirty the render passes --
+        # only the viewport, which draws the tripod.
+        scene.changed.emit(
+            SceneChanged(ChangeKind.SELECTION, self.node_id, fields=("pivot_offset",))
+        )
+
+    def undo(self, scene: Scene) -> None:
+        """Restore the previous offset."""
+        from xraysim.core.events import ChangeKind, SceneChanged
+
+        assert self._old_offset is not None
+        scene[self.node_id].pivot_offset = self._old_offset.copy()
+        scene.changed.emit(
+            SceneChanged(ChangeKind.SELECTION, self.node_id, fields=("pivot_offset",))
+        )
+
+    def serialize(self) -> dict[str, Any]:
+        """Session-replay record."""
+        return {
+            "type": "set_pivot",
+            "node_id": self.node_id,
+            "pivot_world": self.pivot_world.to_dict(),
+        }
+
+    @property
+    def label(self) -> str:
+        """Undo-menu label."""
+        return self.label_text
+
+
+@dataclass
+class SetPivotOffsetCommand:
+    """"Affect Object Only": move the geometry, leaving the pivot frame in place."""
+
+    node_id: str
+    new_transform: Transform
+    new_offset: Transform
+    _old_transform: Transform | None = field(default=None, repr=False)
+    _old_offset: Transform | None = field(default=None, repr=False)
+
+    def do(self, scene: Scene) -> None:
+        """Apply both halves together; they are meaningless apart."""
+        node = scene[self.node_id]
+        if self._old_transform is None:
+            self._old_transform = node.transform.copy()
+            self._old_offset = node.pivot_offset.copy()
+        node.pivot_offset = self.new_offset.copy()
+        scene.set_transform(self.node_id, self.new_transform.copy())
+
+    def undo(self, scene: Scene) -> None:
+        """Restore both."""
+        assert self._old_transform is not None and self._old_offset is not None
+        scene[self.node_id].pivot_offset = self._old_offset.copy()
+        scene.set_transform(self.node_id, self._old_transform.copy())
+
+    def serialize(self) -> dict[str, Any]:
+        """Session-replay record."""
+        return {
+            "type": "set_pivot_offset",
+            "node_id": self.node_id,
+            "transform": self.new_transform.to_dict(),
+            "pivot_offset": self.new_offset.to_dict(),
+        }
+
+    @property
+    def label(self) -> str:
+        """Undo-menu label."""
+        return "Move Object (pivot fixed)"
 
 
 @dataclass

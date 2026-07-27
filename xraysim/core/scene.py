@@ -369,7 +369,11 @@ class Scene:
         src.transform.rotation = look_at_rotation(d, u)
 
         det.transform.translation = center + d * (sid - object_distance)
-        # Panel normal (+Z) points back toward the source.
+        # ``look_at_rotation`` aims local -Z at its argument, so passing -d puts the
+        # panel's local -Z back toward the source and its +Z downstream along the beam.
+        # The renderer only uses the panel's XY plane, so the sign of the normal is a
+        # display convention, not a physical one -- but it has to be stated, because
+        # "the normal" is otherwise ambiguous by exactly a factor of -1.
         det.transform.rotation = look_at_rotation(-d, u)
 
         if notify:

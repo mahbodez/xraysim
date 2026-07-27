@@ -28,7 +28,17 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from xraysim.core.logging_config import get_logger
-from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode, VolumeNode
+from xraysim.core.nodes import DetectorNode, MeshNode, Node, SourceNode, VolumeNode
+from xraysim.core.pivot import (
+    PivotMode,
+    compose_rigid,
+    invert_rigid,
+    move_pivot,
+    offset_about_pivot,
+    pivot_world,
+    rigid_part,
+    transform_about_pivot,
+)
 from xraysim.gui import MATERIAL_MIME_TYPE
 from xraysim.gui.gizmos.transform_gizmo import TransformGizmo
 from xraysim.gui.glsetup import GL_LIBRARY_CANDIDATES
@@ -128,6 +138,21 @@ void main() {
 GIZMO_OVERLAY_ALPHA = 0.30
 
 
+class _NodeState:
+    """The two transforms the pivot algebra needs, without a live node.
+
+    A drag is solved against the state at *press* time, not against whatever the previous
+    move event happened to leave behind; accumulating deltas frame by frame drifts, and
+    the drift shows up as an object that does not come back when the drag is cancelled.
+    """
+
+    __slots__ = ("pivot_offset", "transform")
+
+    def __init__(self, transform: Any, pivot_offset: Any) -> None:
+        self.transform = transform
+        self.pivot_offset = pivot_offset
+
+
 class ShadingMode(enum.Enum):
     """Viewport shading modes (section 10.2)."""
 
@@ -154,6 +179,12 @@ class GLViewport(QOpenGLWidget):
     visibilityRequested = QtCore.Signal(bool)
     """``True`` hides the selection, ``False`` unhides everything."""
 
+    pivotDragFinished = QtCore.Signal(str, object)
+    """"Affect Pivot Only" drag: the new pivot frame in world space."""
+
+    objectDragFinished = QtCore.Signal(str, object, object)
+    """"Affect Object Only" drag: the new ``(transform, pivot_offset)`` pair."""
+
     def __init__(self, scene: Scene, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.scene = scene
@@ -168,8 +199,12 @@ class GLViewport(QOpenGLWidget):
         self.snap_step_mm = 10.0
         self.angle_snap_deg = 5.0
         self.xray_invert = False
+        self.pivot_mode: PivotMode = PivotMode.NORMAL
+        """Which frame the gizmo edits (spec v2 section 7.3)."""
 
         self.gizmo = TransformGizmo()
+        self._drag_start_transform: Any = None
+        self._drag_start_offset: Any = None
 
         self._ctx: Any = None
         self._prog: Any = None
@@ -210,6 +245,18 @@ class GLViewport(QOpenGLWidget):
         self._projection_combo.raise_()
         self._sync_projection_combo()
 
+        # A child QLabel rather than GL text: it costs nothing, reads at any DPI, and is
+        # the difference between a user knowing they are in "Affect Pivot Only" and
+        # filing a bug report about objects that will not move (spec v2 section 7.3).
+        self._badge = QtWidgets.QLabel(self)
+        self._badge.setObjectName("viewportBadge")
+        self._badge.setStyleSheet(
+            "background: rgba(220, 150, 40, 200); color: #101010; font-weight: bold;"
+            "padding: 3px 9px; border-radius: 3px;"
+        )
+        self._badge.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._badge.hide()
+
     # ------------------------------------------------------------------ modes
     @property
     def gizmo_mode(self) -> str:
@@ -228,6 +275,35 @@ class GLViewport(QOpenGLWidget):
     @gizmo_space.setter
     def gizmo_space(self, space: str) -> None:
         self.gizmo.space = space
+
+    def set_pivot_mode(self, mode: PivotMode) -> None:
+        """Switch what the gizmo edits, and say so on screen."""
+        self.pivot_mode = mode
+        self.refresh_badge()
+        self.statusMessage.emit(
+            mode.label if mode is not PivotMode.NORMAL else "Transform mode: normal"
+        )
+        self.update()
+
+    def refresh_badge(self) -> None:
+        """Show or hide the persistent corner badge.
+
+        Anything that changes what a gizmo drag will *do* has to be visible without
+        looking for it: leaving a mode must be obvious, not discovered.
+        """
+        parts = [p for p in (self.pivot_mode.label, self._preview_badge_text()) if p]
+        if not parts:
+            self._badge.hide()
+            return
+        self._badge.setText("   ".join(parts))
+        self._badge.adjustSize()
+        self._badge.move(8, self.height() - self._badge.height() - 8)
+        self._badge.show()
+        self._badge.raise_()
+
+    def _preview_badge_text(self) -> str:
+        """Placeholder for the volume-preview badge of section 3.7."""
+        return ""
 
     def set_projection(self, orthographic: bool) -> None:
         """Switch between perspective and orthographic projection without moving the camera."""
@@ -436,6 +512,7 @@ class GLViewport(QOpenGLWidget):
         if self._ctx is not None:
             ratio = self.devicePixelRatioF()
             self._ctx.viewport = (0, 0, max(int(w * ratio), 1), max(int(h * ratio), 1))
+        self.refresh_badge()
 
     def paintGL(self) -> None:
         """Draw one frame, or the reason there is no frame."""
@@ -568,6 +645,24 @@ class GLViewport(QOpenGLWidget):
         vao.render(moderngl.LINES)
         vbo.release()
 
+    def gizmo_frame(self, node: Node) -> Any:
+        """The frame the gizmo manipulates, given the current pivot mode.
+
+        Move and rotate act on the **pivot frame**, which is the whole point of pivots:
+        rotating about a pivot placed on the beam isocenter spins anatomy in place instead
+        of sweeping it across the detector.
+
+        Scale is the exception and acts on the object's own frame. Scaling about a rotated
+        pivot is precisely the ``S . R`` ordering that produces shear, which no TRS
+        decomposition can hold; section 7.2 requires that be decided rather than left
+        ambiguous, and this is the decision.
+        """
+        if self.gizmo.mode.value == "scale":
+            return node.transform
+        if self.pivot_mode is PivotMode.AFFECT_OBJECT:
+            return rigid_part(node.transform)
+        return pivot_world(node)
+
     def _draw_gizmo(self, vp: NDArray[np.float32]) -> None:
         """Draw the transform gizmo on top of the scene (section 10.3)."""
         import moderngl
@@ -575,7 +670,10 @@ class GLViewport(QOpenGLWidget):
         node = self.scene.get(self.selected_id or "")
         if node is None or not self.gizmo.visible:
             return
-        self.gizmo.configure(node.transform, self.camera, self.width(), self.height())
+        self._draw_pivots(vp)
+        self.gizmo.configure(
+            self.gizmo_frame(node), self.camera, self.width(), self.height()
+        )
         geometry = self.gizmo.geometry()
 
         self._ctx.disable(moderngl.DEPTH_TEST)
@@ -595,6 +693,60 @@ class GLViewport(QOpenGLWidget):
             vao.render(mode)
             vbo.release()
         self._ctx.enable(moderngl.DEPTH_TEST)
+
+    def _draw_pivots(self, vp: NDArray[np.float32]) -> None:
+        """Bracketed tripods at the pivot frames (section 7.5).
+
+        Drawn in a distinct style from the transform gizmo -- bracketed rather than
+        arrowed -- so the two are never confused for one another while a pivot mode is
+        active.
+        """
+        import moderngl
+
+        from xraysim.core.settings import settings
+
+        store = settings()
+        policy = str(store.get("viewport.helpers.show_pivots"))
+        if policy == "never" and self.pivot_mode is PivotMode.NORMAL:
+            return
+        size_px = float(store.get("viewport.helpers.pivot_size_px"))
+
+        nodes = (
+            list(self.scene)
+            if policy == "always"
+            else [n for n in self.scene if n.node_id == self.selected_id]
+        )
+        data: list[float] = []
+        for node in nodes:
+            if not node.visible:
+                continue
+            frame = pivot_world(node)
+            scale = self.camera.world_per_pixel(frame.translation, self.height()) * size_px
+            basis = frame.matrix()[:3, :3]
+            origin = frame.translation
+            active = self.pivot_mode is not PivotMode.NORMAL
+            for axis in range(3):
+                rgb = [0.35, 0.35, 0.35]
+                rgb[axis] = 1.0 if active else 0.8
+                tip = origin + basis[:, axis] * scale
+                data += [*origin, *rgb, *tip, *rgb]
+                # The bracket: two short ticks at the tip, perpendicular to the axis.
+                for other in range(3):
+                    if other == axis:
+                        continue
+                    tick = basis[:, other] * scale * 0.18
+                    data += [*(tip - tick), *rgb, *(tip + tick), *rgb]
+        if not data:
+            return
+        arr = np.asarray(data, dtype=np.float32).ravel()
+        vbo = self._ctx.buffer(arr.tobytes())
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
+        self._ctx.disable(moderngl.DEPTH_TEST)
+        self._flat["u_mvp"].write(vp.T.tobytes())
+        self._flat["u_alpha"].value = 1.0
+        vao.render(moderngl.LINES)
+        self._ctx.enable(moderngl.DEPTH_TEST)
+        vbo.release()
 
     def _draw_view_cube(self, aspect: float) -> None:
         """Small orientation cube in the top-right corner (section 10.3)."""
@@ -757,10 +909,17 @@ class GLViewport(QOpenGLWidget):
             if node is not None and self.gizmo.visible:
                 handle = self.gizmo.pick(self._pixel(event.position()))
                 if handle is not None and self.gizmo.begin_drag(
-                    handle, self._pixel(event.position()), node.transform
+                    handle, self._pixel(event.position()), self.gizmo_frame(node)
                 ):
+                    # Both halves of the node's state are remembered: a pivot-mode drag
+                    # rewrites the offset rather than the transform, and cancelling has to
+                    # restore whichever one moved.
+                    self._drag_start_transform = node.transform.copy()
+                    self._drag_start_offset = node.pivot_offset.copy()
                     self.statusMessage.emit(
                         f"{self.gizmo_mode.capitalize()} {handle.label}"
+                        + (f" [{self.pivot_mode.label}]" if self.pivot_mode
+                           is not PivotMode.NORMAL else "")
                     )
                     self.update()
                     return
@@ -817,30 +976,72 @@ class GLViewport(QOpenGLWidget):
         node = self.scene.get(self.selected_id or "")
         if node is None:
             return
-        transform = self.gizmo.drag(
+        frame = self.gizmo.drag(
             self._pixel(pos),
             snap_mm=self.snap_step_mm if self.snap_enabled else None,
             snap_deg=self.angle_snap_deg if self.angle_snap_enabled else None,
         )
-        if transform is None:
+        if frame is None:
             return
-        node.transform = transform
+        self._apply_frame(node, frame)
         self.transformChanging.emit(node.node_id)
         self.update()
 
+    def _apply_frame(self, node: Node, frame: Any) -> None:
+        """Turn the gizmo's new frame into the node state the current pivot mode implies.
+
+        The gizmo is handed whichever frame :meth:`gizmo_frame` chose and hands back that
+        frame moved. Converting once, here, is what keeps the three pivot modes from
+        turning into three parallel drag implementations.
+        """
+        if self.gizmo.mode.value == "scale":
+            node.transform = frame
+            return
+
+        start_transform = self._drag_start_transform or node.transform
+        start_offset = self._drag_start_offset or node.pivot_offset
+        start_node = _NodeState(start_transform, start_offset)
+
+        if self.pivot_mode is PivotMode.AFFECT_OBJECT:
+            delta = compose_rigid(invert_rigid(rigid_part(start_transform)), rigid_part(frame))
+            node.transform, node.pivot_offset = offset_about_pivot(start_node, delta)
+            return
+
+        start_pivot = pivot_world(start_node)
+        delta = compose_rigid(invert_rigid(start_pivot), rigid_part(frame))
+        if self.pivot_mode is PivotMode.AFFECT_PIVOT:
+            node.pivot_offset = move_pivot(start_node, delta)
+            node.transform = start_transform.copy()
+        else:
+            node.transform = transform_about_pivot(start_node, delta)
+
     def _finish_gizmo_drag(self) -> None:
-        """Hand the final transform to the command stack and restore the original."""
+        """Hand the result to the command stack and restore the pre-drag state."""
         node = self.scene.get(self.selected_id or "")
         start = self.gizmo.cancel_drag()
         self.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.ArrowCursor))
         if node is None or start is None:
+            self._clear_drag_state()
             self.update()
             return
-        # The widget never mutates the scene permanently: it restores the original
-        # transform and hands the new one to the command stack.
-        final = node.transform.copy()
-        node.transform = start
-        self.transformDragFinished.emit(node.node_id, final)
+
+        # The widget never mutates the scene permanently: it restores the original state
+        # and hands the new one to the command stack.
+        final_transform = node.transform.copy()
+        final_offset = node.pivot_offset.copy()
+        node.transform = (self._drag_start_transform or final_transform).copy()
+        node.pivot_offset = (self._drag_start_offset or final_offset).copy()
+
+        if self.pivot_mode is PivotMode.AFFECT_PIVOT and self.gizmo.mode.value != "scale":
+            node.pivot_offset = final_offset
+            pivot = pivot_world(node)
+            node.pivot_offset = (self._drag_start_offset or final_offset).copy()
+            self.pivotDragFinished.emit(node.node_id, pivot)
+        elif self.pivot_mode is PivotMode.AFFECT_OBJECT and self.gizmo.mode.value != "scale":
+            self.objectDragFinished.emit(node.node_id, final_transform, final_offset)
+        else:
+            self.transformDragFinished.emit(node.node_id, final_transform)
+        self._clear_drag_state()
         self.update()
 
     def _cancel_gizmo_drag(self) -> None:
@@ -848,10 +1049,17 @@ class GLViewport(QOpenGLWidget):
         node = self.scene.get(self.selected_id or "")
         start = self.gizmo.cancel_drag()
         if node is not None and start is not None:
-            node.transform = start
+            node.transform = (self._drag_start_transform or node.transform).copy()
+            node.pivot_offset = (self._drag_start_offset or node.pivot_offset).copy()
             self.transformChanging.emit(node.node_id)
+        self._clear_drag_state()
         self.statusMessage.emit("Transform cancelled")
         self.update()
+
+    def _clear_drag_state(self) -> None:
+        """Forget the pre-drag snapshot."""
+        self._drag_start_transform = None
+        self._drag_start_offset = None
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Cursor-centred zoom."""
