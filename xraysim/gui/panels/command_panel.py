@@ -15,7 +15,7 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from xraysim.core.commands import (
     SetAttributeCommand,
@@ -30,6 +30,7 @@ from xraysim.geometry.primitives import PRIMITIVES
 from xraysim.materials.presets import preset_names
 
 if TYPE_CHECKING:  # pragma: no cover
+    from xraysim.api.facade import RenderSettings
     from xraysim.core.commands import CommandStack
     from xraysim.core.scene import Scene
 
@@ -495,6 +496,10 @@ class CommandPanel(QtWidgets.QTabWidget):
     # ------------------------------------------------------------------ Render
     def _build_render(self) -> QtWidgets.QWidget:
         """Technique factors and render controls."""
+        from xraysim.api.presets import DETECTORS, TECHNIQUES
+        from xraysim.detector.grid import GRID_PRESETS
+        from xraysim.source.focal_spot import FOCAL_SPOT_PRESETS
+
         inner = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(inner)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -502,13 +507,14 @@ class CommandPanel(QtWidgets.QTabWidget):
 
         preset_rollout = Rollout("Technique Preset")
         self.preset_combo = QtWidgets.QComboBox()
-        from xraysim.api.presets import TECHNIQUES
-
+        self.preset_combo.addItem("Custom")
         self.preset_combo.addItems(list(TECHNIQUES))
-        apply_button = QtWidgets.QPushButton("Apply preset")
-        apply_button.clicked.connect(self._apply_technique)
+        self.preset_notes = QtWidgets.QLabel("")
+        self.preset_notes.setWordWrap(True)
+        self.preset_notes.setStyleSheet("color: #9a9a9a; font-size: 11px;")
         preset_rollout.body.addRow(self.preset_combo)
-        preset_rollout.body.addRow(apply_button)
+        preset_rollout.body.addRow(self.preset_notes)
+        self.preset_combo.currentTextChanged.connect(self._on_technique_selected)
         layout.addWidget(preset_rollout)
 
         source_rollout = Rollout("Source")
@@ -518,14 +524,21 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.cu_spin = _spin(0.0, 5.0, 0.05, 3)
         self.heel_check = QtWidgets.QCheckBox("Heel effect")
         self.heel_check.setChecked(True)
+        self.focal_combo = QtWidgets.QComboBox()
+        self.focal_combo.addItems(list(FOCAL_SPOT_PRESETS))
         for label, widget in (
-            ("kVp", self.kvp_spin), ("mAs", self.mas_spin),
-            ("Inherent Al (mm)", self.al_spin), ("Added Cu (mm)", self.cu_spin),
+            ("kVp", self.kvp_spin),
+            ("mAs", self.mas_spin),
+            ("Inherent Al (mm)", self.al_spin),
+            ("Added Cu (mm)", self.cu_spin),
+            ("Focal spot", self.focal_combo),
         ):
             source_rollout.body.addRow(label, widget)
-            widget.valueChanged.connect(self._apply_source)
         source_rollout.body.addRow(self.heel_check)
-        self.heel_check.toggled.connect(self._apply_source)
+        for spin in (self.kvp_spin, self.mas_spin, self.al_spin, self.cu_spin):
+            spin.valueChanged.connect(self._on_technique_source_changed)
+        self.heel_check.toggled.connect(self._on_technique_source_changed)
+        self.focal_combo.currentTextChanged.connect(self._on_focal_changed)
         layout.addWidget(source_rollout)
 
         quality_rollout = Rollout("Beam Quality")
@@ -535,34 +548,92 @@ class CommandPanel(QtWidgets.QTabWidget):
         quality_rollout.body.addRow(self.quality_label)
         layout.addWidget(quality_rollout)
 
-        geometry_rollout = Rollout("Geometry")
+        geometry_rollout = Rollout("Collimation / Geometry")
         self.sid_spin = _spin(100.0, 5000.0, 10.0, 1)
         self.sid_spin.setValue(1800.0)
         self.view_combo = QtWidgets.QComboBox()
         self.view_combo.addItems(["PA", "AP", "LATERAL", "RLAT", "AXIAL"])
+        self.field_w_spin = _spin(10.0, 1000.0, 10.0, 1)
+        self.field_h_spin = _spin(10.0, 1000.0, 10.0, 1)
+        self.field_w_spin.setValue(350.0)
+        self.field_h_spin.setValue(430.0)
+        self.grid_combo = QtWidgets.QComboBox()
+        self.grid_combo.addItems(list(GRID_PRESETS))
         place_button = QtWidgets.QPushButton("Place source and detector")
         place_button.clicked.connect(self._place_geometry)
         geometry_rollout.body.addRow("SID (mm)", self.sid_spin)
         geometry_rollout.body.addRow("View", self.view_combo)
+        geometry_rollout.body.addRow("Field width (mm)", self.field_w_spin)
+        geometry_rollout.body.addRow("Field height (mm)", self.field_h_spin)
+        geometry_rollout.body.addRow("Anti-scatter grid", self.grid_combo)
         geometry_rollout.body.addRow(place_button)
+        self.sid_spin.valueChanged.connect(self._on_sid_changed)
+        self.view_combo.currentTextChanged.connect(self._mark_technique_custom)
+        self.field_w_spin.valueChanged.connect(self._on_field_changed)
+        self.field_h_spin.valueChanged.connect(self._on_field_changed)
+        self.grid_combo.currentTextChanged.connect(self._on_grid_changed)
         layout.addWidget(geometry_rollout)
 
-        render_rollout = Rollout("Render")
+        detector_rollout = Rollout("Detector")
+        self.detector_combo = QtWidgets.QComboBox()
+        self.detector_combo.addItems(list(DETECTORS))
+        detector_rollout.body.addRow("Preset", self.detector_combo)
+        self.detector_combo.currentTextChanged.connect(self._on_detector_changed)
+        layout.addWidget(detector_rollout)
+
+        exposure_rollout = Rollout("Exposure")
+        self.aec_spin = _spin(0.1, 50.0, 0.5, 2)
+        self.aec_spin.setValue(2.5)
+        self.aec_spin.setToolTip("Target detector air kerma for Auto Exposure (AEC)")
+        exposure_rollout.body.addRow("AEC target (µGy)", self.aec_spin)
+        self.aec_spin.valueChanged.connect(self._mark_technique_custom)
+        layout.addWidget(exposure_rollout)
+
+        render_rollout = Rollout("Render pipeline")
         self.noise_check = QtWidgets.QCheckBox("Quantum + electronic noise")
         self.noise_check.setChecked(True)
+        self.mtf_check = QtWidgets.QCheckBox("Detector MTF blur")
+        self.mtf_check.setChecked(True)
         self.postproc_check = QtWidgets.QCheckBox("Cosmetic post-processing")
         self.postproc_check.setChecked(True)
-        warn = QtWidgets.QLabel("non-physical / appearance only")
+        warn = QtWidgets.QLabel("post-processing is non-physical / appearance only")
         warn.setStyleSheet("color: #d9a441; font-size: 11px;")
+        self.scatter_check = QtWidgets.QCheckBox("Approximate scatter (kernel)")
+        self.scatter_check.setChecked(False)
+        self.scatter_check.setToolTip(
+            "Optional kernel-superposition scatter; approximate, not transport."
+        )
+        self.subsamples_spin = QtWidgets.QSpinBox()
+        self.subsamples_spin.setRange(1, 4)
+        self.subsamples_spin.setValue(1)
+        self.subsamples_spin.setToolTip("NxN stratified pixel supersampling")
+        self.seed_spin = QtWidgets.QSpinBox()
+        self.seed_spin.setRange(0, 2_147_483_647)
+        self.seed_spin.setValue(0)
+        self.focal_mode_combo = QtWidgets.QComboBox()
+        self.focal_mode_combo.addItems(["fast", "accurate"])
         render_button = QtWidgets.QPushButton("Render (full quality)")
         render_button.clicked.connect(self.renderRequested.emit)
         render_rollout.body.addRow(self.noise_check)
+        render_rollout.body.addRow(self.mtf_check)
         render_rollout.body.addRow(self.postproc_check)
         render_rollout.body.addRow(warn)
+        render_rollout.body.addRow(self.scatter_check)
+        render_rollout.body.addRow("Subsamples", self.subsamples_spin)
+        render_rollout.body.addRow("Noise seed", self.seed_spin)
+        render_rollout.body.addRow("Focal spot mode", self.focal_mode_combo)
         render_rollout.body.addRow(render_button)
         layout.addWidget(render_rollout)
 
         layout.addStretch(1)
+
+        # Default scene is CHEST_PA; mirror that into the widgets without rewriting the scene.
+        self._updating = True
+        try:
+            self.preset_combo.setCurrentText("CHEST_PA")
+            self._fill_technique_widgets(TECHNIQUES["CHEST_PA"])
+        finally:
+            self._updating = False
         return _scroll_page(inner)
 
     # ------------------------------------------------------------------ binding
@@ -745,12 +816,184 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.refresh_beam_quality()
         self.sceneEdited.emit()
 
-    def _apply_technique(self) -> None:
+    def render_settings(self) -> RenderSettings:
+        """Build :class:`~xraysim.api.facade.RenderSettings` from the pipeline widgets."""
+        from xraysim.api.facade import RenderSettings
+        from xraysim.detector.scatter import KernelSuperpositionScatter, NoScatter
+
+        return RenderSettings(
+            aovs=("intensity", "lambda", "object_id"),
+            subsamples=int(self.subsamples_spin.value()),
+            resolution_scale=1.0,
+            focal_spot_mode=self.focal_mode_combo.currentText(),
+            seed=int(self.seed_spin.value()),
+            apply_noise=self.noise_check.isChecked(),
+            apply_mtf=self.mtf_check.isChecked(),
+            apply_postproc=self.postproc_check.isChecked(),
+            scatter_model=(
+                KernelSuperpositionScatter()
+                if self.scatter_check.isChecked()
+                else NoScatter()
+            ),
+        )
+
+    def aec_target_ugy(self) -> float:
+        """Detector air-kerma target used by Auto Exposure."""
+        return float(self.aec_spin.value())
+
+    def _mark_technique_custom(self, *_args: object) -> None:
+        """Named presets no longer match once the user edits a technique-linked field."""
+        if self._updating:
+            return
+        if self.preset_combo.currentText() != "Custom":
+            self._updating = True
+            try:
+                self.preset_combo.setCurrentText("Custom")
+                self.preset_notes.setText("")
+            finally:
+                self._updating = False
+
+    def _on_technique_source_changed(self, *_args: object) -> None:
+        """Source spin/check edits: write the scene and leave the named preset."""
+        if self._updating:
+            return
+        self._mark_technique_custom()
+        self._apply_source()
+
+    def _on_focal_changed(self, *_args: object) -> None:
+        """Replace the source focal spot from the combo."""
+        if self._updating:
+            return
+        self._mark_technique_custom()
+        node = self.scene.source_node
+        if node is None or node.source is None:
+            return
+        from xraysim.core.events import SceneChanged
+        from xraysim.source.focal_spot import focal_spot_preset
+
+        node.source.focal_spot = focal_spot_preset(self.focal_combo.currentText())
+        node.source.invalidate()
+        self.scene.changed.emit(SceneChanged(ChangeKind.SOURCE_SPECTRUM))
+        self.sceneEdited.emit()
+
+    def _on_sid_changed(self, *_args: object) -> None:
+        """SID edits update collimation reference distance; placement is still explicit."""
+        if self._updating:
+            return
+        self._mark_technique_custom()
+        node = self.scene.source_node
+        if node is None or node.source is None:
+            return
+        from dataclasses import replace
+
+        from xraysim.core.events import SceneChanged
+
+        node.source.collimation = replace(
+            node.source.collimation,
+            reference_distance_mm=self.sid_spin.value(),
+        )
+        self.scene.changed.emit(SceneChanged(ChangeKind.SOURCE_POSITION))
+        self.sceneEdited.emit()
+
+    def _on_field_changed(self, *_args: object) -> None:
+        """Collimated field size at the SID reference plane."""
+        if self._updating:
+            return
+        self._mark_technique_custom()
+        node = self.scene.source_node
+        if node is None or node.source is None:
+            return
+        from dataclasses import replace
+
+        from xraysim.core.events import SceneChanged
+
+        node.source.collimation = replace(
+            node.source.collimation,
+            width_mm=self.field_w_spin.value(),
+            height_mm=self.field_h_spin.value(),
+            reference_distance_mm=self.sid_spin.value(),
+        )
+        self.scene.changed.emit(SceneChanged(ChangeKind.SOURCE_SPECTRUM))
+        self.sceneEdited.emit()
+
+    def _on_grid_changed(self, *_args: object) -> None:
+        """Anti-scatter grid on the active detector."""
+        if self._updating:
+            return
+        self._mark_technique_custom()
+        detector_node = self.scene.detector_node
+        if detector_node is None or detector_node.detector is None:
+            return
+        from xraysim.core.events import SceneChanged
+        from xraysim.detector.grid import grid_preset
+
+        detector_node.detector.grid = grid_preset(self.grid_combo.currentText())
+        self.scene.changed.emit(SceneChanged(ChangeKind.DETECTOR_RESPONSE))
+        self.sceneEdited.emit()
+
+    def _on_detector_changed(self, *_args: object) -> None:
+        """Swap the flat-panel configuration; preserve pixel count and current grid."""
+        if self._updating:
+            return
+        detector_node = self.scene.detector_node
+        if detector_node is None or detector_node.detector is None:
+            return
+        from xraysim.api.presets import DETECTORS
+        from xraysim.core.events import SceneChanged
+        from xraysim.detector.grid import grid_preset
+
+        old = detector_node.detector
+        pixels = old.geometry.pixels
+        grid_name = self.grid_combo.currentText()
+        new_detector = DETECTORS[self.detector_combo.currentText()].make()
+        new_detector.geometry.pixels = pixels
+        new_detector.grid = grid_preset(grid_name)
+        detector_node.detector = new_detector
+        self.scene.changed.emit(SceneChanged(ChangeKind.DETECTOR_GEOMETRY))
+        self.sceneEdited.emit()
+
+    def _fill_technique_widgets(self, preset: object) -> None:
+        """Push a :class:`~xraysim.api.presets.TechniquePreset` into the technique widgets."""
+        from xraysim.api.presets import TechniquePreset
+
+        assert isinstance(preset, TechniquePreset)
+        self.kvp_spin.setValue(preset.kvp)
+        self.mas_spin.setValue(preset.mas)
+        self.al_spin.setValue(preset.inherent_filtration_mm_al)
+        self.cu_spin.setValue(
+            next((t for m, t in preset.added_filters if m == "Copper"), 0.0)
+        )
+        index = self.focal_combo.findText(preset.focal_spot)
+        if index >= 0:
+            self.focal_combo.setCurrentIndex(index)
+        self.sid_spin.setValue(preset.sid_mm)
+        view_index = self.view_combo.findText(preset.view)
+        if view_index >= 0:
+            self.view_combo.setCurrentIndex(view_index)
+        self.field_w_spin.setValue(preset.field_mm[0])
+        self.field_h_spin.setValue(preset.field_mm[1])
+        grid_index = self.grid_combo.findText(preset.grid)
+        if grid_index >= 0:
+            self.grid_combo.setCurrentIndex(grid_index)
+        self.aec_spin.setValue(preset.target_detector_kerma_ugy)
+        self.heel_check.setChecked(True)
+        self.preset_notes.setText(preset.notes or preset.name)
+
+    def _on_technique_selected(self, name: str) -> None:
+        """Selecting a named technique applies it; Custom leaves widgets alone."""
+        if self._updating or not name or name == "Custom":
+            return
+        self._apply_technique(name)
+
+    def _apply_technique(self, name: str | None = None) -> None:
         """Apply a named clinical preset (section 4.3)."""
         from xraysim.api.presets import TECHNIQUES
         from xraysim.detector.grid import grid_preset
 
-        preset = TECHNIQUES[self.preset_combo.currentText()]
+        key = name or self.preset_combo.currentText()
+        if key == "Custom" or key not in TECHNIQUES:
+            return
+        preset = TECHNIQUES[key]
         source_node = self.scene.source_node
         detector_node = self.scene.detector_node
         if source_node is None or detector_node is None:
@@ -761,16 +1004,9 @@ class CommandPanel(QtWidgets.QTabWidget):
 
         self._updating = True
         try:
-            self.kvp_spin.setValue(preset.kvp)
-            self.mas_spin.setValue(preset.mas)
-            self.al_spin.setValue(preset.inherent_filtration_mm_al)
-            self.cu_spin.setValue(
-                next((t for m, t in preset.added_filters if m == "Copper"), 0.0)
-            )
-            self.sid_spin.setValue(preset.sid_mm)
-            index = self.view_combo.findText(preset.view)
-            if index >= 0:
-                self.view_combo.setCurrentIndex(index)
+            if self.preset_combo.currentText() != key:
+                self.preset_combo.setCurrentText(key)
+            self._fill_technique_widgets(preset)
         finally:
             self._updating = False
 
@@ -786,4 +1022,14 @@ class CommandPanel(QtWidgets.QTabWidget):
         except ValueError as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot place geometry", str(exc))
             return
+        node = self.scene.source_node
+        if node is not None and node.source is not None:
+            from dataclasses import replace
+
+            node.source.collimation = replace(
+                node.source.collimation,
+                width_mm=self.field_w_spin.value(),
+                height_mm=self.field_h_spin.value(),
+                reference_distance_mm=self.sid_spin.value(),
+            )
         self.sceneEdited.emit()

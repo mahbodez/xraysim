@@ -855,13 +855,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def render_now(self) -> None:
         """F9: full-quality render into the Render View."""
-        self.renderer.base_settings = RenderSettings(
-            aovs=("intensity", "lambda", "object_id"),
-            subsamples=1,
-            resolution_scale=1.0,
-            apply_noise=self.command_panel.noise_check.isChecked(),
-            apply_postproc=self.command_panel.postproc_check.isChecked(),
-        )
+        self.renderer.base_settings = self.command_panel.render_settings()
         self.status_message.setText("Rendering...")
         self.renderer.request_full()
 
@@ -869,13 +863,14 @@ class MainWindow(QtWidgets.QMainWindow):
         """AEC-like mAs solve (section 4.3)."""
         from xraysim.api.facade import auto_exposure
 
+        target = self.command_panel.aec_target_ugy()
         try:
-            mas = auto_exposure(self.scene, target_kerma_ugy=2.5)
+            mas = auto_exposure(self.scene, target_kerma_ugy=target)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Auto exposure failed", str(exc))
             return
         self.command_panel.mas_spin.setValue(mas)
-        self.status_message.setText(f"AEC: {mas:.3f} mAs for 2.5 uGy")
+        self.status_message.setText(f"AEC: {mas:.3f} mAs for {target:.2f} uGy")
 
     def _on_render_result_threadsafe(
         self, result: Any, quality: RenderQuality, generation: int

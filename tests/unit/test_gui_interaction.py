@@ -491,3 +491,85 @@ class TestActiveShadeFraming:
         viewport.scene.detector_node.detector.geometry.size_mm = (430.0, 350.0)
         viewport._xray_object_id = np.zeros((350, 430), dtype=np.int32)
         assert viewport._xray_pixel(QtCore.QPointF(2.0, viewport.height() / 2)) is None
+
+
+class TestRenderTabPresets:
+    """Named technique presets fill the knobs; edits fall back to Custom."""
+
+    def test_named_preset_fills_technique_widgets(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.api.presets import TECHNIQUES
+
+        panel = window.command_panel
+        panel.preset_combo.setCurrentText("ABDOMEN_AP")
+        qapp.processEvents()
+        preset = TECHNIQUES["ABDOMEN_AP"]
+        assert panel.preset_combo.currentText() == "ABDOMEN_AP"
+        assert panel.kvp_spin.value() == pytest.approx(preset.kvp)
+        assert panel.mas_spin.value() == pytest.approx(preset.mas)
+        assert panel.grid_combo.currentText() == preset.grid
+        assert panel.focal_combo.currentText() == preset.focal_spot
+        assert panel.field_w_spin.value() == pytest.approx(preset.field_mm[0])
+        assert panel.field_h_spin.value() == pytest.approx(preset.field_mm[1])
+        assert panel.aec_spin.value() == pytest.approx(preset.target_detector_kerma_ugy)
+        assert window.scene.source_node.source.kvp == pytest.approx(preset.kvp)
+
+    def test_editing_a_technique_field_switches_to_custom(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        panel = window.command_panel
+        panel.preset_combo.setCurrentText("CHEST_PA")
+        qapp.processEvents()
+        assert panel.preset_combo.currentText() == "CHEST_PA"
+        panel.kvp_spin.setValue(90.0)
+        qapp.processEvents()
+        assert panel.preset_combo.currentText() == "Custom"
+        assert window.scene.source_node.source.kvp == pytest.approx(90.0)
+
+    def test_grid_edit_switches_to_custom(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        panel = window.command_panel
+        panel.preset_combo.setCurrentText("CHEST_PA")
+        qapp.processEvents()
+        panel.grid_combo.setCurrentText("none")
+        qapp.processEvents()
+        assert panel.preset_combo.currentText() == "Custom"
+        assert window.scene.detector_node.detector.grid is None
+
+    def test_render_settings_reflect_pipeline_widgets(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.detector.scatter import KernelSuperpositionScatter, NoScatter
+
+        panel = window.command_panel
+        panel.noise_check.setChecked(False)
+        panel.mtf_check.setChecked(False)
+        panel.postproc_check.setChecked(True)
+        panel.scatter_check.setChecked(True)
+        panel.subsamples_spin.setValue(2)
+        panel.seed_spin.setValue(42)
+        panel.focal_mode_combo.setCurrentText("accurate")
+        qapp.processEvents()
+        settings = panel.render_settings()
+        assert settings.apply_noise is False
+        assert settings.apply_mtf is False
+        assert settings.apply_postproc is True
+        assert isinstance(settings.scatter_model, KernelSuperpositionScatter)
+        assert settings.subsamples == 2
+        assert settings.seed == 42
+        assert settings.focal_spot_mode == "accurate"
+        panel.scatter_check.setChecked(False)
+        assert isinstance(panel.render_settings().scatter_model, NoScatter)
+
+    def test_pipeline_edits_do_not_clear_named_preset(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        panel = window.command_panel
+        panel.preset_combo.setCurrentText("EXTREMITY")
+        qapp.processEvents()
+        panel.noise_check.setChecked(False)
+        panel.subsamples_spin.setValue(3)
+        qapp.processEvents()
+        assert panel.preset_combo.currentText() == "EXTREMITY"
