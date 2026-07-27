@@ -9,7 +9,7 @@ dist/
 .pytest_cache/
 .coverage
 htmlcov/
-
+.vscode/
 # Warp kernel cache
 warp_cache/
 

@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from xraysim.core.commands import RemoveNodeCommand, SetVisibilityCommand
+from xraysim.core.commands import RemoveNodeCommand, SetMaterialCommand, SetVisibilityCommand
 from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode, VolumeNode
+from xraysim.gui import MATERIAL_MIME_TYPE
 
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.commands import CommandStack
@@ -16,10 +17,93 @@ if TYPE_CHECKING:  # pragma: no cover
 KIND_ICONS = {"mesh": "M", "volume": "V", "source": "S", "detector": "D"}
 
 
+class _ObjectTree(QtWidgets.QTreeWidget):
+    """Tree that accepts material drops and handles the object hotkeys."""
+
+    materialDropped = QtCore.Signal(str, str)
+    deleteRequested = QtCore.Signal()
+    renameRequested = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.DropOnly)
+        self._drop_row: QtWidgets.QTreeWidgetItem | None = None
+
+    def _target(self, pos: QtCore.QPoint) -> str | None:
+        """Node id of the mesh row under ``pos``, if it can take a material."""
+        item = self.itemAt(pos)
+        if item is None:
+            return None
+        node_id = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+        kind = item.data(1, QtCore.Qt.ItemDataRole.UserRole)
+        return str(node_id) if kind == "mesh" else None
+
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        """Accept only the Material Editor's payload."""
+        if event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
+        """Highlight the row the material would be assigned to."""
+        if not event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+            event.ignore()
+            return
+        position = event.position().toPoint()
+        target = self._target(position)
+        self._highlight(self.itemAt(position) if target else None)
+        if target is None:
+            event.ignore()
+        else:
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event: QtGui.QDragLeaveEvent) -> None:
+        """Clear the drop highlight."""
+        self._highlight(None)
+        event.accept()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        """Assign the dropped material."""
+        self._highlight(None)
+        target = self._target(event.position().toPoint())
+        if target is None or not event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+            event.ignore()
+            return
+        name = bytes(event.mimeData().data(MATERIAL_MIME_TYPE).data()).decode("utf-8")
+        self.materialDropped.emit(target, name)
+        event.acceptProposedAction()
+
+    def _highlight(self, item: QtWidgets.QTreeWidgetItem | None) -> None:
+        """Show which row is under the drag."""
+        if item is self._drop_row:
+            return
+        if self._drop_row is not None:
+            self._drop_row.setBackground(0, QtGui.QBrush())
+        if item is not None:
+            item.setBackground(0, QtGui.QBrush(QtGui.QColor("#2f5d3a")))
+        self._drop_row = item
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        """Delete and rename, so the tree behaves like the viewport."""
+        if event.key() in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace):
+            self.deleteRequested.emit()
+            return
+        if event.key() == QtCore.Qt.Key.Key_F2:
+            self.renameRequested.emit()
+            return
+        super().keyPressEvent(event)
+
+
 class SceneExplorer(QtWidgets.QWidget):
     """Tree of scene objects with visibility toggles and selection."""
 
     selectionChanged = QtCore.Signal(str)
+    sceneEdited = QtCore.Signal()
+    materialDropped = QtCore.Signal(str, str)
+    deleteRequested = QtCore.Signal()
+    renameRequested = QtCore.Signal()
 
     def __init__(
         self, scene: Scene, stack: CommandStack, parent: QtWidgets.QWidget | None = None
@@ -37,7 +121,7 @@ class SceneExplorer(QtWidgets.QWidget):
         self.filter.textChanged.connect(self.refresh)
         layout.addWidget(self.filter)
 
-        self.tree = QtWidgets.QTreeWidget()
+        self.tree = _ObjectTree()
         self.tree.setHeaderLabels(["Object", "Type", "Priority", "Material"])
         self.tree.setColumnWidth(0, 170)
         self.tree.setColumnWidth(1, 60)
@@ -48,6 +132,9 @@ class SceneExplorer(QtWidgets.QWidget):
         self.tree.itemChanged.connect(self._on_item_changed)
         self.tree.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._context_menu)
+        self.tree.materialDropped.connect(self.materialDropped)
+        self.tree.deleteRequested.connect(self.deleteRequested)
+        self.tree.renameRequested.connect(self.renameRequested)
         layout.addWidget(self.tree)
 
         self.summary = QtWidgets.QLabel()
@@ -61,6 +148,7 @@ class SceneExplorer(QtWidgets.QWidget):
         self._updating = True
         try:
             needle = self.filter.text().strip().lower()
+            selected = self.selected_node_id()
             self.tree.clear()
             counts = {"mesh": 0, "volume": 0, "source": 0, "detector": 0}
             for node in self.scene:
@@ -79,6 +167,7 @@ class SceneExplorer(QtWidgets.QWidget):
                     [node.name, KIND_ICONS.get(kind, "?"), str(node.priority), material]
                 )
                 item.setData(0, QtCore.Qt.ItemDataRole.UserRole, node.node_id)
+                item.setData(1, QtCore.Qt.ItemDataRole.UserRole, kind)
                 item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(
                     0,
@@ -94,6 +183,7 @@ class SceneExplorer(QtWidgets.QWidget):
                     elif severity == "warning":
                         item.setForeground(0, QtGui.QBrush(QtGui.QColor("#d9a441")))
                         item.setToolTip(0, node.health.summary())
+                item.setSelected(node.node_id == selected)
                 self.tree.addTopLevelItem(item)
 
             self.summary.setText(
@@ -109,6 +199,8 @@ class SceneExplorer(QtWidgets.QWidget):
         try:
             for i in range(self.tree.topLevelItemCount()):
                 item = self.tree.topLevelItem(i)
+                if item is None:
+                    continue
                 match = item.data(0, QtCore.Qt.ItemDataRole.UserRole) == node_id
                 item.setSelected(match)
                 if match:
@@ -140,6 +232,34 @@ class SceneExplorer(QtWidgets.QWidget):
         node = self.scene.get(node_id)
         if node is not None and node.visible != visible:
             self.stack.execute(SetVisibilityCommand(node_id, visible))
+            self.sceneEdited.emit()
+
+    def isolate(self, node_id: str) -> None:
+        """Hide everything except one object, the source and the detector."""
+        self.stack.begin_group("Isolate")
+        for other in self.scene:
+            want = other.node_id == node_id or isinstance(other, (SourceNode, DetectorNode))
+            if other.visible != want:
+                self.stack.execute(SetVisibilityCommand(other.node_id, want))
+        self.stack.end_group()
+        self.sceneEdited.emit()
+
+    def show_all(self) -> None:
+        """Unhide every object."""
+        self.stack.begin_group("Show All")
+        for other in self.scene:
+            if not other.visible:
+                self.stack.execute(SetVisibilityCommand(other.node_id, True))
+        self.stack.end_group()
+        self.sceneEdited.emit()
+
+    def assign_material(self, node_id: str, name: str) -> None:
+        """Assign a material by name -- the drop handler for both drag targets."""
+        node = self.scene.get(node_id)
+        if not isinstance(node, MeshNode):
+            return
+        self.stack.execute(SetMaterialCommand(node_id, name))
+        self.sceneEdited.emit()
 
     def _context_menu(self, pos: QtCore.QPoint) -> None:
         """Right-click actions."""
@@ -152,15 +272,23 @@ class SceneExplorer(QtWidgets.QWidget):
             return
 
         menu = QtWidgets.QMenu(self)
-        delete = menu.addAction("Delete")
+        rename = menu.addAction("Rename\tF2")
+        delete = menu.addAction("Delete\tDel")
+        menu.addSeparator()
         isolate = menu.addAction("Isolate")
         show_all = menu.addAction("Show All")
+        health = node.health if isinstance(node, MeshNode) else None
         health_action = None
-        if isinstance(node, MeshNode) and node.health is not None:
+        if health is not None:
             menu.addSeparator()
             health_action = menu.addAction("Mesh health details...")
 
         chosen = menu.exec(self.tree.mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == rename:
+            self.renameRequested.emit()
+            return
         if chosen == delete:
             if isinstance(node, (SourceNode, DetectorNode)):
                 QtWidgets.QMessageBox.information(
@@ -170,26 +298,14 @@ class SceneExplorer(QtWidgets.QWidget):
                 )
                 return
             self.stack.execute(RemoveNodeCommand(node_id))
+            self.sceneEdited.emit()
         elif chosen == isolate:
-            self.stack.begin_group("Isolate")
-            for other in self.scene:
-                want = other.node_id == node_id or isinstance(
-                    other, (SourceNode, DetectorNode)
-                )
-                if other.visible != want:
-                    self.stack.execute(SetVisibilityCommand(other.node_id, want))
-            self.stack.end_group()
+            self.isolate(node_id)
         elif chosen == show_all:
-            self.stack.begin_group("Show All")
-            for other in self.scene:
-                if not other.visible:
-                    self.stack.execute(SetVisibilityCommand(other.node_id, True))
-            self.stack.end_group()
-        elif health_action is not None and chosen == health_action:
+            self.show_all()
+        elif health is not None and chosen == health_action:
             QtWidgets.QMessageBox.information(
                 self, f"Mesh health: {node.name}",
-                node.health.summary()
-                + "\n\n"
-                + "\n".join(node.health.notes or ["no issues reported"]),
+                health.summary() + "\n\n" + "\n".join(health.notes or ["no issues reported"]),
             )
         self.refresh()

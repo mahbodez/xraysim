@@ -82,6 +82,15 @@ class ProgressiveRenderer:
 
         self.scene = scene
         self.base_settings = base_settings or RenderSettings()
+        self.interactive_settings: RenderSettings | None = None
+        """Verbatim settings for preview renders.
+
+        Without this the preview is derived from ``base_settings``, so raising the full
+        render to 1024 also raises the preview to 512 and the interactive frame rate
+        collapses at exactly the moment the user starts dragging. Setting it pins the
+        two ends of the ladder independently.
+        """
+
         self.on_result = on_result
         self.on_error = on_error
         self.idle_delay = idle_delay
@@ -191,14 +200,21 @@ class ProgressiveRenderer:
 
         from xraysim.api.facade import render
 
-        settings = copy.copy(self.base_settings)
         if request.quality is RenderQuality.INTERACTIVE:
-            # Section 7.4: no noise, no post-processing, nearest upsample.
-            settings.resolution_scale = self.base_settings.resolution_scale * INTERACTIVE_SCALE
-            settings.subsamples = 1
-            settings.apply_noise = False
-            settings.apply_postproc = False
-            settings.apply_mtf = False
+            if self.interactive_settings is not None:
+                settings = copy.copy(self.interactive_settings)
+            else:
+                # Section 7.4: no noise, no post-processing, nearest upsample.
+                settings = copy.copy(self.base_settings)
+                settings.resolution_scale = (
+                    self.base_settings.resolution_scale * INTERACTIVE_SCALE
+                )
+                settings.subsamples = 1
+                settings.apply_noise = False
+                settings.apply_postproc = False
+                settings.apply_mtf = False
+        else:
+            settings = copy.copy(self.base_settings)
 
         t0 = time.perf_counter()
         result = render(self.scene, settings.aovs, settings=settings, cache=self.cache)

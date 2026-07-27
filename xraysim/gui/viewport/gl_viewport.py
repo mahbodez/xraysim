@@ -10,7 +10,11 @@
   the output of the actual X-ray renderer at interactive resolution (section 10.5).
   Objects stay selectable in this mode via the ``object_id`` AOV.
 
-Navigation follows the 3ds Max scheme of section 10.3.
+Navigation follows the 3ds Max scheme of section 10.3, with Alt + LMB accepted as an
+alias for Alt + MMB because plenty of laptops and pens have no usable middle button.
+
+The widget owns no scene state: selection, transform drags, deletes and material drops
+are all emitted as signals and turned into commands by the main window (section 10.4).
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from xraysim.core.logging_config import get_logger
 from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode, VolumeNode
+from xraysim.gui import MATERIAL_MIME_TYPE
+from xraysim.gui.gizmos.transform_gizmo import TransformGizmo
 from xraysim.gui.glsetup import GL_LIBRARY_CANDIDATES
 from xraysim.gui.viewport.camera import Camera
 
@@ -67,6 +73,8 @@ void main() {
     vec3 base = u_color * (0.35 + 0.65 * ndl) + rim;
     if (u_selected == 1) {
         base = mix(base, vec3(1.0, 0.62, 0.15), 0.45);
+    } else if (u_selected == 2) {
+        base = mix(base, vec3(0.30, 0.85, 0.45), 0.55);
     }
     f_color = vec4(base, u_alpha);
 }
@@ -94,25 +102,30 @@ void main() { f_color = vec4(v_color, u_alpha); }
 
 IMAGE_VERTEX = """
 #version 330
+uniform vec2 u_scale;
 in vec2 in_position;
 in vec2 in_uv;
 out vec2 v_uv;
 void main() {
     v_uv = in_uv;
-    gl_Position = vec4(in_position, 0.0, 1.0);
+    gl_Position = vec4(in_position * u_scale, 0.0, 1.0);
 }
 """
 
 IMAGE_FRAGMENT = """
 #version 330
 uniform sampler2D u_image;
+uniform int u_invert;
 in vec2 v_uv;
 out vec4 f_color;
 void main() {
     float v = texture(u_image, v_uv).r;
+    if (u_invert == 1) { v = 1.0 - v; }
     f_color = vec4(v, v, v, 1.0);
 }
 """
+
+GIZMO_OVERLAY_ALPHA = 0.30
 
 
 class ShadingMode(enum.Enum):
@@ -127,9 +140,19 @@ class GLViewport(QOpenGLWidget):
     """The main 3D viewport widget."""
 
     selectionChanged = QtCore.Signal(str)
+    transformChanging = QtCore.Signal(str)
+    """Emitted continuously during a gizmo drag, for real-time ActiveShade."""
+
     transformDragFinished = QtCore.Signal(str, object)
     cameraChanged = QtCore.Signal()
     statusMessage = QtCore.Signal(str)
+    contextMenuRequested = QtCore.Signal(object)
+    materialDropped = QtCore.Signal(str, str)
+    deleteRequested = QtCore.Signal()
+    cloneRequested = QtCore.Signal()
+    renameRequested = QtCore.Signal()
+    visibilityRequested = QtCore.Signal(bool)
+    """``True`` hides the selection, ``False`` unhides everything."""
 
     def __init__(self, scene: Scene, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -140,11 +163,13 @@ class GLViewport(QOpenGLWidget):
         self.edged_faces = False
         self.selected_id: str | None = None
         self.lock_selection = False
-        self.gizmo_mode = "select"
         self.snap_enabled = False
         self.angle_snap_enabled = False
         self.snap_step_mm = 10.0
         self.angle_snap_deg = 5.0
+        self.xray_invert = False
+
+        self.gizmo = TransformGizmo()
 
         self._ctx: Any = None
         self._prog: Any = None
@@ -155,18 +180,39 @@ class GLViewport(QOpenGLWidget):
         self._image_texture: Any = None
         self._image_vao: Any = None
         self._xray_image: NDArray[np.float64] | None = None
+        self._xray_object_id: NDArray[np.int32] | None = None
+        self._xray_object_ids: list[str] = []
         self._gl_error: str | None = None
         self._qt_fbo: Any = None
         self.renderer_name: str = ""
 
         self._last_pos = QtCore.QPointF()
-        self._dragging = False
-        self._drag_axis: int | None = None
-        self._drag_start_transform: Any = None
+        self._navigation: str | None = None
+        self._drop_target_id: str | None = None
 
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(320, 240)
+
+    # ------------------------------------------------------------------ modes
+    @property
+    def gizmo_mode(self) -> str:
+        """Current transform mode as a string (``select`` / ``move`` / ...)."""
+        return str(self.gizmo.mode.value)
+
+    @gizmo_mode.setter
+    def gizmo_mode(self, mode: str) -> None:
+        self.gizmo.set_mode(mode)
+
+    @property
+    def gizmo_space(self) -> str:
+        """Reference coordinate system for the gizmo: ``world`` or ``local``."""
+        return self.gizmo.space
+
+    @gizmo_space.setter
+    def gizmo_space(self, space: str) -> None:
+        self.gizmo.space = space
 
     # ------------------------------------------------------------------ GL setup
     def _create_context(self) -> Any:
@@ -271,8 +317,6 @@ class GLViewport(QOpenGLWidget):
 
     def _build_grid(self) -> None:
         """Construction grid on the LPS XY plane, with highlighted axes."""
-        import moderngl
-
         lines: list[list[float]] = []
         extent = 500.0
         step = 50.0
@@ -290,7 +334,6 @@ class GLViewport(QOpenGLWidget):
         self._grid_vao = self._ctx.vertex_array(
             self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
         )
-        del moderngl
 
     def _build_image_quad(self) -> None:
         """Full-screen quad for the X-ray (ActiveShade) mode."""
@@ -397,10 +440,7 @@ class GLViewport(QOpenGLWidget):
             self._ctx.wireframe = False
 
         self._ctx.wireframe = False
-
-        if self.selected_id and self.gizmo_mode in ("move", "rotate", "scale"):
-            self._draw_gizmo(vp)
-
+        self._draw_gizmo(vp)
         self._draw_view_cube(aspect)
 
     def _draw_mesh(self, node: MeshNode, vp: NDArray[np.float32], edge_pass: bool = False) -> None:
@@ -418,12 +458,18 @@ class GLViewport(QOpenGLWidget):
             else np.array(material.color, dtype=np.float32)
         )
 
+        highlight = 0
+        if node.node_id == self._drop_target_id:
+            highlight = 2
+        elif node.node_id == self.selected_id:
+            highlight = 1
+
         self._prog["u_mvp"].write(mvp.T.tobytes())
         self._prog["u_model"].write(model.T.tobytes())
         self._prog["u_color"].value = tuple(float(c) for c in colour)
         self._prog["u_eye"].value = tuple(float(c) for c in self.camera.eye)
         self._prog["u_alpha"].value = 1.0
-        self._prog["u_selected"].value = 1 if node.node_id == self.selected_id else 0
+        self._prog["u_selected"].value = 0 if edge_pass else highlight
         vao.render(moderngl.TRIANGLES)
 
     def _draw_volume_box(self, node: VolumeNode, vp: NDArray[np.float32]) -> None:
@@ -475,56 +521,32 @@ class GLViewport(QOpenGLWidget):
         vbo.release()
 
     def _draw_gizmo(self, vp: NDArray[np.float32]) -> None:
-        """Screen-space-constant transform gizmo with axis handles (section 10.3)."""
+        """Draw the transform gizmo on top of the scene (section 10.3)."""
         import moderngl
 
         node = self.scene.get(self.selected_id or "")
-        if node is None:
+        if node is None or not self.gizmo.visible:
             return
-        origin = node.transform.translation
-        # Constant screen size: scale by distance to the camera.
-        scale = 0.12 * float(np.linalg.norm(self.camera.eye - origin))
-        axes = np.eye(3) * scale
-        colours = [(0.85, 0.25, 0.25), (0.3, 0.8, 0.3), (0.3, 0.5, 0.9)]
+        self.gizmo.configure(node.transform, self.camera, self.width(), self.height())
+        geometry = self.gizmo.geometry()
 
-        data = []
-        for i in range(3):
-            rgb = colours[i]
-            if self.gizmo_mode == "rotate":
-                # Ring in the plane normal to this axis.
-                normal = np.zeros(3)
-                normal[i] = 1.0
-                basis_a = np.roll(normal, 1)
-                basis_b = np.cross(normal, basis_a)
-                for k in range(48):
-                    t0 = 2 * np.pi * k / 48
-                    t1 = 2 * np.pi * (k + 1) / 48
-                    p0 = origin + scale * (np.cos(t0) * basis_a + np.sin(t0) * basis_b)
-                    p1 = origin + scale * (np.cos(t1) * basis_a + np.sin(t1) * basis_b)
-                    data += [*p0, *rgb, *p1, *rgb]
-            else:
-                data += [*origin, *rgb, *(origin + axes[i]), *rgb]
-                if self.gizmo_mode == "move":
-                    # Plane handles, as in Max.
-                    j = (i + 1) % 3
-                    a = origin + axes[i] * 0.35
-                    b = a + axes[j] * 0.35
-                    c = origin + axes[j] * 0.35
-                    data += [*a, *rgb, *b, *rgb, *b, *rgb, *c, *rgb]
-
-        arr = np.asarray(data, dtype=np.float32).ravel()
-        if arr.size == 0:
-            return
-        vbo = self._ctx.buffer(arr.tobytes())
-        vao = self._ctx.vertex_array(
-            self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
-        )
         self._ctx.disable(moderngl.DEPTH_TEST)
         self._flat["u_mvp"].write(vp.T.tobytes())
-        self._flat["u_alpha"].value = 1.0
-        vao.render(moderngl.LINES)
+        for data, mode, alpha in (
+            (geometry.overlay, moderngl.TRIANGLES, GIZMO_OVERLAY_ALPHA),
+            (geometry.triangles, moderngl.TRIANGLES, 1.0),
+            (geometry.lines, moderngl.LINES, 1.0),
+        ):
+            if data.size == 0:
+                continue
+            vbo = self._ctx.buffer(np.ascontiguousarray(data).tobytes())
+            vao = self._ctx.vertex_array(
+                self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
+            )
+            self._flat["u_alpha"].value = alpha
+            vao.render(mode)
+            vbo.release()
         self._ctx.enable(moderngl.DEPTH_TEST)
-        vbo.release()
 
     def _draw_view_cube(self, aspect: float) -> None:
         """Small orientation cube in the top-right corner (section 10.3)."""
@@ -561,29 +583,80 @@ class GLViewport(QOpenGLWidget):
         """True when a GL context was created successfully."""
         return self._ctx is not None
 
-    def set_xray_image(self, image: NDArray[np.float64]) -> None:
-        """Supply the latest X-ray render for ActiveShade mode."""
+    # ------------------------------------------------------------------ ActiveShade
+    def set_xray_image(
+        self,
+        image: NDArray[np.float64],
+        object_id: NDArray[np.int32] | None = None,
+        object_ids: list[str] | None = None,
+    ) -> None:
+        """Supply the latest X-ray render for ActiveShade mode.
+
+        The ``object_id`` AOV comes along so clicking in X-ray mode selects the object
+        the ray actually hit rather than whatever bounding box the preview camera
+        happens to line up with (section 10.5).
+        """
         self._xray_image = np.asarray(image, dtype=np.float64)
-        self.update()
+        self._xray_object_id = None if object_id is None else np.asarray(object_id)
+        self._xray_object_ids = list(object_ids or [])
+        if self.shading is ShadingMode.XRAY:
+            self.update()
+
+    def _xray_fit(self, image_shape: tuple[int, int]) -> tuple[float, float]:
+        """Scale factors that letterbox the render into the widget without distortion.
+
+        The detector's *physical* aspect ratio is used where it is known, so a panel with
+        non-square pixels still displays with the right proportions.
+        """
+        height, width = image_shape
+        image_aspect = width / max(height, 1)
+        node = self.scene.detector_node
+        if node is not None and node.detector is not None:
+            size = node.detector.size_mm
+            if size[1] > 0:
+                image_aspect = float(size[0]) / float(size[1])
+        widget_aspect = self.width() / max(self.height(), 1)
+        if image_aspect >= widget_aspect:
+            return 1.0, widget_aspect / image_aspect
+        return image_aspect / widget_aspect, 1.0
 
     def _draw_xray(self) -> None:
-        """Blit the X-ray render as a full-screen textured quad."""
+        """Blit the X-ray render as an aspect-correct textured quad."""
         if self._xray_image is None or self._ctx is None:
             return
         img = self._xray_image
-        lo, hi = float(img.min()), float(img.max())
-        normalised = ((img - lo) / max(hi - lo, 1e-12)).astype(np.float32)
+        # Percentile rather than min/max: one saturated pixel must not flatten the whole
+        # preview, which is exactly what happens on a scene with a small metal object.
+        sample = img[::4, ::4] if img.size > 65536 else img
+        lo, hi = (float(v) for v in np.percentile(sample, [0.5, 99.5]))
+        normalised = np.clip((img - lo) / max(hi - lo, 1e-12), 0.0, 1.0).astype(np.float32)
         h, w = normalised.shape
 
         if self._image_texture is None or self._image_texture.size != (w, h):
             if self._image_texture is not None:
                 self._image_texture.release()
             self._image_texture = self._ctx.texture((w, h), 1, dtype="f4")
-            self._image_texture.filter = (0x2600, 0x2600)  # GL_NEAREST
+            self._image_texture.filter = (0x2601, 0x2601)  # GL_LINEAR
         self._image_texture.write(np.ascontiguousarray(normalised).tobytes())
         self._image_texture.use(0)
         self._image_prog["u_image"].value = 0
+        self._image_prog["u_scale"].value = self._xray_fit(normalised.shape)
+        self._image_prog["u_invert"].value = 1 if self.xray_invert else 0
         self._image_vao.render(mode=5)  # GL_TRIANGLE_STRIP
+
+    def _xray_pixel(self, pos: QtCore.QPointF) -> tuple[int, int] | None:
+        """Widget position to a pixel in the displayed render, or ``None`` if outside."""
+        if self._xray_object_id is None:
+            return None
+        height, width = self._xray_object_id.shape
+        scale_x, scale_y = self._xray_fit((height, width))
+        ndc_x = (2.0 * pos.x() / max(self.width(), 1) - 1.0) / scale_x
+        ndc_y = (1.0 - 2.0 * pos.y() / max(self.height(), 1)) / scale_y
+        if abs(ndc_x) > 1.0 or abs(ndc_y) > 1.0:
+            return None
+        col = int((ndc_x + 1.0) * 0.5 * width)
+        row = int((1.0 - ndc_y) * 0.5 * height)
+        return min(max(row, 0), height - 1), min(max(col, 0), width - 1)
 
     # ------------------------------------------------------------------ input
     def _ndc(self, pos: QtCore.QPointF) -> tuple[float, float]:
@@ -593,65 +666,144 @@ class GLViewport(QOpenGLWidget):
             1.0 - 2.0 * pos.y() / max(self.height(), 1),
         )
 
+    def _pixel(self, pos: QtCore.QPointF) -> tuple[float, float]:
+        """Widget coordinates as a plain pixel pair, for the gizmo."""
+        return (pos.x(), pos.y())
+
+    @staticmethod
+    def _navigation_action(
+        button: QtCore.Qt.MouseButton, alt: bool, ctrl: bool
+    ) -> str | None:
+        """Map a press to a navigation action, or ``None`` for a scene interaction.
+
+        Resolved once on press and remembered for the whole drag: deriving it afresh on
+        every move event means letting go of Alt halfway through an orbit silently turns
+        it into a pan.
+        """
+        if button is QtCore.Qt.MouseButton.MiddleButton:
+            if alt and ctrl:
+                return "zoom"
+            return "orbit" if alt else "pan"
+        if button is QtCore.Qt.MouseButton.LeftButton and alt:
+            return "zoom" if ctrl else "orbit"
+        return None
+
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         """Begin navigation, selection or a gizmo drag."""
         self._last_pos = event.position()
+        mods = event.modifiers()
+        alt = bool(mods & QtCore.Qt.KeyboardModifier.AltModifier)
+        ctrl = bool(mods & QtCore.Qt.KeyboardModifier.ControlModifier)
+
+        if event.button() == QtCore.Qt.MouseButton.RightButton and self.gizmo.dragging:
+            self._cancel_gizmo_drag()
+            return
+
+        navigation = self._navigation_action(event.button(), alt, ctrl)
+        if navigation is not None:
+            self._navigation = navigation
+            return
 
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            if self.gizmo_mode in ("move", "rotate", "scale") and self.selected_id:
-                self._drag_axis = self._pick_gizmo_axis(event.position())
-                if self._drag_axis is not None:
-                    node = self.scene.get(self.selected_id)
-                    if node is not None:
-                        self._drag_start_transform = node.transform.copy()
-                        self._dragging = True
-                        return
+            node = self.scene.get(self.selected_id or "")
+            if node is not None and self.gizmo.visible:
+                handle = self.gizmo.pick(self._pixel(event.position()))
+                if handle is not None and self.gizmo.begin_drag(
+                    handle, self._pixel(event.position()), node.transform
+                ):
+                    self.statusMessage.emit(
+                        f"{self.gizmo_mode.capitalize()} {handle.label}"
+                    )
+                    self.update()
+                    return
             if not self.lock_selection:
-                self._pick(event.position())
+                self._select(self._pick_id(event.position()))
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Navigation and gizmo dragging (section 10.3)."""
+        """Navigation, gizmo dragging and hover feedback (section 10.3)."""
         pos = event.position()
         dx = pos.x() - self._last_pos.x()
         dy = pos.y() - self._last_pos.y()
         self._last_pos = pos
 
-        buttons = event.buttons()
-        mods = event.modifiers()
-        alt = bool(mods & QtCore.Qt.KeyboardModifier.AltModifier)
-        ctrl = bool(mods & QtCore.Qt.KeyboardModifier.ControlModifier)
-
-        if self._dragging and self._drag_axis is not None:
-            self._apply_gizmo_drag(dx, dy)
-            self.update()
-            return
-
-        if buttons & QtCore.Qt.MouseButton.MiddleButton:
-            if alt and ctrl:
+        if self._navigation is not None:
+            if self._navigation == "zoom":
                 self.camera.dolly(dy * 4.0)
-            elif alt:
+            elif self._navigation == "orbit":
                 self.camera.orbit(dx, dy)
             else:
                 self.camera.pan(dx, dy, self.height())
             self.cameraChanged.emit()
             self.update()
+            return
+
+        if self.gizmo.dragging:
+            self._apply_gizmo_drag(pos)
+            return
+
+        idle = event.buttons() == QtCore.Qt.MouseButton.NoButton
+        hoverable = idle and self.gizmo.visible and bool(self.selected_id)
+        if hoverable and self.gizmo.update_hover(self._pixel(pos)):
+            self.setCursor(
+                QtGui.QCursor(
+                    QtCore.Qt.CursorShape.OpenHandCursor
+                    if self.gizmo.hover is not None
+                    else QtCore.Qt.CursorShape.ArrowCursor
+                )
+            )
+            self.update()
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Finish a gizmo drag, emitting one coalesced command (section 10.4)."""
-        if self._dragging and self.selected_id:
-            node = self.scene.get(self.selected_id)
-            if node is not None:
-                # The widget never mutates the scene permanently: it restores the
-                # original transform and hands the new one to the command stack.
-                final = node.transform.copy()
-                if self._drag_start_transform is not None:
-                    node.transform = self._drag_start_transform
-                self.transformDragFinished.emit(self.selected_id, final)
-        self._dragging = False
-        self._drag_axis = None
-        self._drag_start_transform = None
+        """Finish navigation, or commit a gizmo drag as one command (section 10.4)."""
+        if self._navigation is not None:
+            self._navigation = None
+            return
+        if self.gizmo.dragging:
+            self._finish_gizmo_drag()
+            return
         super().mouseReleaseEvent(event)
+
+    def _apply_gizmo_drag(self, pos: QtCore.QPointF) -> None:
+        """Solve and apply the in-progress drag, previewing it in the scene."""
+        node = self.scene.get(self.selected_id or "")
+        if node is None:
+            return
+        transform = self.gizmo.drag(
+            self._pixel(pos),
+            snap_mm=self.snap_step_mm if self.snap_enabled else None,
+            snap_deg=self.angle_snap_deg if self.angle_snap_enabled else None,
+        )
+        if transform is None:
+            return
+        node.transform = transform
+        self.transformChanging.emit(node.node_id)
+        self.update()
+
+    def _finish_gizmo_drag(self) -> None:
+        """Hand the final transform to the command stack and restore the original."""
+        node = self.scene.get(self.selected_id or "")
+        start = self.gizmo.cancel_drag()
+        self.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.ArrowCursor))
+        if node is None or start is None:
+            self.update()
+            return
+        # The widget never mutates the scene permanently: it restores the original
+        # transform and hands the new one to the command stack.
+        final = node.transform.copy()
+        node.transform = start
+        self.transformDragFinished.emit(node.node_id, final)
+        self.update()
+
+    def _cancel_gizmo_drag(self) -> None:
+        """Right-click during a drag: put the object back where it started."""
+        node = self.scene.get(self.selected_id or "")
+        start = self.gizmo.cancel_drag()
+        if node is not None and start is not None:
+            node.transform = start
+            self.transformChanging.emit(node.node_id)
+        self.statusMessage.emit("Transform cancelled")
+        self.update()
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Cursor-centred zoom."""
@@ -661,26 +813,68 @@ class GLViewport(QOpenGLWidget):
         self.cameraChanged.emit()
         self.update()
 
+    def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:
+        """Right-click in the viewport: select what is under the cursor, then ask.
+
+        The menu itself is built by the main window, which owns the command stack and
+        the material table; the viewport only reports where and on what.
+        """
+        if self._navigation is not None or self.gizmo.dragging:
+            event.ignore()
+            return
+        node_id = self._pick_id(QtCore.QPointF(event.pos()))
+        if node_id and node_id != self.selected_id and not self.lock_selection:
+            self._select(node_id)
+        self.contextMenuRequested.emit(event.globalPos())
+        event.accept()
+
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         """The section 10.3 shortcut table."""
         key = event.key()
         mods = event.modifiers()
         ctrl = bool(mods & QtCore.Qt.KeyboardModifier.ControlModifier)
         shift = bool(mods & QtCore.Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & QtCore.Qt.KeyboardModifier.AltModifier)
 
-        mapping = {
-            QtCore.Qt.Key.Key_Q: ("select", None),
-            QtCore.Qt.Key.Key_W: ("move", None),
-            QtCore.Qt.Key.Key_E: ("rotate", None),
-            QtCore.Qt.Key.Key_R: ("scale", None),
+        modes = {
+            int(QtCore.Qt.Key.Key_Q): "select",
+            int(QtCore.Qt.Key.Key_W): "move",
+            int(QtCore.Qt.Key.Key_E): "rotate",
+            int(QtCore.Qt.Key.Key_R): "scale",
         }
-        if key in mapping:
-            self.gizmo_mode = mapping[key][0]
+        if key in modes:
+            self.gizmo.set_mode(modes[key])
             self.statusMessage.emit(f"Mode: {self.gizmo_mode}")
+        elif key in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace):
+            self.deleteRequested.emit()
+            return
+        elif key == QtCore.Qt.Key.Key_D and ctrl:
+            self.cloneRequested.emit()
+            return
+        elif key == QtCore.Qt.Key.Key_F2:
+            self.renameRequested.emit()
+            return
+        elif key == QtCore.Qt.Key.Key_H and alt:
+            self.visibilityRequested.emit(False)
+            return
+        elif key == QtCore.Qt.Key.Key_H:
+            self.visibilityRequested.emit(True)
+            return
+        elif key == QtCore.Qt.Key.Key_Escape:
+            if self.gizmo.dragging:
+                self._cancel_gizmo_drag()
+            elif self.selected_id:
+                self._select(None)
+            return
+        elif key == QtCore.Qt.Key.Key_X:
+            self.gizmo.space = "local" if self.gizmo.space == "world" else "world"
+            self.statusMessage.emit(f"Gizmo space: {self.gizmo.space}")
         elif key == QtCore.Qt.Key.Key_Z and ctrl and shift:
             self.zoom_extents(all_objects=True)
         elif key == QtCore.Qt.Key.Key_Z and not ctrl:
             self.zoom_extents(all_objects=self.selected_id is None)
+        elif key == QtCore.Qt.Key.Key_Home:
+            self.zoom_extents(all_objects=True)
         elif key == QtCore.Qt.Key.Key_G:
             self.show_grid = not self.show_grid
         elif key == QtCore.Qt.Key.Key_S:
@@ -717,6 +911,53 @@ class GLViewport(QOpenGLWidget):
         self.cameraChanged.emit()
         self.update()
 
+    # ------------------------------------------------------------------ drag and drop
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        """Accept material drags from the Material Editor."""
+        if event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+            event.setDropAction(QtCore.Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
+        """Highlight the mesh the material would land on."""
+        if not event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+            event.ignore()
+            return
+        node_id = self._pick_id(event.position())
+        node = self.scene.get(node_id or "")
+        # Volumes take their materials from an HU map, not from an assignment, so they
+        # are not drop targets: silently reassigning one would be a lie.
+        target = node_id if isinstance(node, MeshNode) else None
+        if target != self._drop_target_id:
+            self._drop_target_id = target
+            self.update()
+        if target is None:
+            event.ignore()
+        else:
+            event.setDropAction(QtCore.Qt.DropAction.CopyAction)
+            event.accept()
+
+    def dragLeaveEvent(self, event: QtGui.QDragLeaveEvent) -> None:
+        """Clear the drop highlight."""
+        if self._drop_target_id is not None:
+            self._drop_target_id = None
+            self.update()
+        event.accept()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        """Assign the dropped material to the highlighted mesh."""
+        target = self._drop_target_id
+        self._drop_target_id = None
+        self.update()
+        if target is None or not event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+            event.ignore()
+            return
+        name = bytes(event.mimeData().data(MATERIAL_MIME_TYPE).data()).decode("utf-8")
+        self.materialDropped.emit(target, name)
+        event.acceptProposedAction()
+
     # ------------------------------------------------------------------ picking
     def zoom_extents(self, all_objects: bool = False) -> None:
         """Z / Ctrl+Shift+Z."""
@@ -729,13 +970,23 @@ class GLViewport(QOpenGLWidget):
         self.camera.zoom_extents(self.scene.bounds(renderable_only=False))
         self.update()
 
-    def _pick(self, pos: QtCore.QPointF) -> None:
-        """Select the closest object along the cursor ray.
+    def _select(self, node_id: str | None) -> None:
+        """Set the selection and tell the rest of the UI."""
+        self.selected_id = node_id
+        self.gizmo.hover = None
+        self.selectionChanged.emit(node_id or "")
+        self.update()
 
-        Uses a CPU ray-AABB test against world bounds: fast, dependency-free and precise
-        enough for selection. Precise picking in X-ray mode uses the ``object_id`` AOV
-        instead (section 10.5).
+    def _pick_id(self, pos: QtCore.QPointF) -> str | None:
+        """The node under the cursor, or ``None``.
+
+        In X-ray mode this reads the ``object_id`` AOV, which is exact. Otherwise it is
+        a CPU ray-AABB test against world bounds: fast, dependency-free and precise
+        enough for selection in a preview.
         """
+        if self.shading is ShadingMode.XRAY:
+            return self._pick_xray(pos)
+
         aspect = self.width() / max(self.height(), 1)
         origin, direction = self.camera.ray_through_ndc(self._ndc(pos), aspect)
 
@@ -753,94 +1004,14 @@ class GLViewport(QOpenGLWidget):
             if t_hi >= max(t_lo, 0.0) and t_lo < best_t:
                 best_t = t_lo
                 best_id = node.node_id
+        return best_id
 
-        self.selected_id = best_id
-        self.selectionChanged.emit(best_id or "")
-        self.update()
-
-    def _pick_gizmo_axis(self, pos: QtCore.QPointF) -> int | None:
-        """Which gizmo axis, if any, is under the cursor."""
-        node = self.scene.get(self.selected_id or "")
-        if node is None:
+    def _pick_xray(self, pos: QtCore.QPointF) -> str | None:
+        """Selection in ActiveShade mode, from the ``object_id`` AOV (section 10.5)."""
+        pixel = self._xray_pixel(pos)
+        if pixel is None or self._xray_object_id is None:
             return None
-        aspect = self.width() / max(self.height(), 1)
-        vp = self.camera.view_projection(aspect)
-        origin = node.transform.translation
-        scale = 0.12 * float(np.linalg.norm(self.camera.eye - origin))
-        cursor = np.array(self._ndc(pos))
-
-        def project(p: NDArray[np.float64]) -> NDArray[np.float64] | None:
-            """World point to NDC, or None if behind the camera."""
-            clip = vp @ np.array([*p, 1.0])
-            if clip[3] <= 1e-9:
-                return None
-            return clip[:2] / clip[3]
-
-        origin_ndc = project(origin)
-        if origin_ndc is None:
-            return None
-
-        best_axis = None
-        best_distance = 0.06  # NDC pick radius
-        for axis in range(3):
-            tip = np.zeros(3)
-            tip[axis] = scale
-            tip_ndc = project(origin + tip)
-            if tip_ndc is None:
-                continue
-            seg = tip_ndc - origin_ndc
-            length2 = float(seg @ seg)
-            if length2 < 1e-12:
-                continue
-            t = float(np.clip((cursor - origin_ndc) @ seg / length2, 0.0, 1.0))
-            distance = float(np.linalg.norm(cursor - (origin_ndc + t * seg)))
-            if distance < best_distance:
-                best_distance = distance
-                best_axis = axis
-        return best_axis
-
-    def _apply_gizmo_drag(self, dx: float, dy: float) -> None:
-        """Apply an in-progress gizmo drag to the node's transform."""
-        node = self.scene.get(self.selected_id or "")
-        if node is None or self._drag_axis is None:
-            return
-        axis = self._drag_axis
-
-        if self.gizmo_mode == "move":
-            world_per_px = (
-                2.0
-                * self.camera.distance
-                * np.tan(np.radians(self.camera.fov_y_deg) * 0.5)
-                / max(self.height(), 1)
-            )
-            direction = np.zeros(3)
-            direction[axis] = 1.0
-            # Project the screen drag onto the axis as seen by the camera.
-            screen_axis = np.array([self.camera.right @ direction, -(self.camera.up @ direction)])
-            norm = float(np.linalg.norm(screen_axis))
-            amount = 0.0 if norm < 1e-9 else (dx * screen_axis[0] + dy * screen_axis[1]) / norm
-            node.transform.translation = node.transform.translation + direction * (
-                amount * world_per_px
-            )
-            if self.snap_enabled:
-                node.transform.translation = (
-                    np.round(node.transform.translation / self.snap_step_mm)
-                    * self.snap_step_mm
-                )
-        elif self.gizmo_mode == "rotate":
-            from xraysim.core.transform import quat_from_axis_angle, quat_multiply
-
-            direction = np.zeros(3)
-            direction[axis] = 1.0
-            angle = np.radians((dx + dy) * 0.4)
-            if self.angle_snap_enabled:
-                step = np.radians(self.angle_snap_deg)
-                angle = round(angle / step) * step
-            node.transform.rotation = quat_multiply(
-                quat_from_axis_angle(direction, angle), node.transform.rotation
-            )
-        elif self.gizmo_mode == "scale":
-            factor = float(np.exp((dx - dy) * 0.005))
-            scale = node.transform.scale.copy()
-            scale[axis] *= factor
-            node.transform.scale = scale
+        index = int(self._xray_object_id[pixel])
+        if 0 <= index < len(self._xray_object_ids):
+            return self._xray_object_ids[index]
+        return None

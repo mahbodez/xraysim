@@ -23,6 +23,7 @@ Every scene mutation goes through the :class:`~xraysim.core.commands.CommandStac
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +31,20 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from xraysim.api.facade import RenderSettings
-from xraysim.core.commands import AddNodeCommand, CommandStack, TransformCommand
+from xraysim.core.commands import (
+    AddNodeCommand,
+    CommandStack,
+    RemoveNodeCommand,
+    SetAttributeCommand,
+    SetMaterialCommand,
+    TransformCommand,
+)
+from xraysim.core.events import ChangeKind
 from xraysim.core.logging_config import get_logger
+from xraysim.core.nodes import DetectorNode, MeshNode, Node, SourceNode, new_node_id
 from xraysim.core.scene import Scene
 from xraysim.core.serialize import load_scene, save_scene
+from xraysim.geometry.primitives import PRIMITIVES
 from xraysim.gui.panels.command_panel import CommandPanel
 from xraysim.gui.panels.material_editor import MaterialEditor
 from xraysim.gui.panels.render_view import LogPanel, MeshHealthPanel, RenderView
@@ -42,6 +53,35 @@ from xraysim.gui.viewport.gl_viewport import GLViewport, ShadingMode
 from xraysim.render.progressive import ProgressiveRenderer, RenderQuality
 
 logger = get_logger(__name__)
+
+PREVIEW_SCALE = 0.25
+"""Interactive ActiveShade resolution, as a fraction of the detector's pixel count."""
+
+PREVIEW_THROTTLE_MS = 40
+"""Coalescing window for live preview requests while a gizmo is being dragged."""
+
+SHORTCUTS = """\
+MMB drag             Pan
+Alt + MMB / LMB      Orbit
+Ctrl + Alt + MMB     Zoom
+Wheel                Zoom (cursor-centred)
+Z / Home             Zoom extents (selection / all)
+Ctrl+Shift+Z         Zoom extents all
+Q / W / E / R        Select / Move / Rotate / Scale
+X                    Toggle world / local gizmo space
+RMB during a drag    Cancel the transform
+Esc                  Cancel drag, or deselect
+Del                  Delete selected
+Ctrl+D               Clone selected
+F2                   Rename selected
+H / Alt+H            Hide selected / unhide all
+S / A                Toggle snap / angle snap
+G                    Toggle grid
+F3 / F4              Wireframe / edged faces
+T / L / F / P        Top / Left / Front / Perspective
+Ctrl+Z / Ctrl+Y      Undo / Redo
+Space                Lock selection
+F9 / F10             Render / ActiveShade"""
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -74,14 +114,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_statusbar()
         self._connect()
 
-        self.renderer = ProgressiveRenderer(
-            self.scene,
-            base_settings=RenderSettings(
-                aovs=("intensity", "object_id"), subsamples=1, resolution_scale=0.5
-            ),
-            on_result=self._on_render_result_threadsafe,
-            on_error=lambda exc: logger.error("render failed: %s", exc),
-        )
+        # Coalesces the burst of live-preview requests a gizmo drag produces into at
+        # most one render request per frame.
+        self._preview_timer = QtCore.QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(PREVIEW_THROTTLE_MS)
+        self._preview_timer.timeout.connect(self._request_preview)
+
+        self.renderer = self._make_renderer(self.scene)
         self.renderer.start()
         self.renderReady.connect(self._on_render_result)
 
@@ -145,6 +185,21 @@ class MainWindow(QtWidgets.QMainWindow):
         edit_menu = self.menuBar().addMenu("&Edit")
         self.undo_action = self._action(edit_menu, "&Undo", "Ctrl+Z", self.undo)
         self.redo_action = self._action(edit_menu, "&Redo", "Ctrl+Y", self.redo)
+        edit_menu.addSeparator()
+        # These carry their key in the label rather than as a QAction shortcut: a
+        # window-wide Del would swallow the key from the Scene Explorer's filter box.
+        self._action(edit_menu, "&Clone Selected\tCtrl+D", None, self.clone_selected)
+        self._action(edit_menu, "&Rename Selected\tF2", None, self.rename_selected)
+        self._action(edit_menu, "&Delete Selected\tDel", None, self.delete_selected)
+        edit_menu.addSeparator()
+        self._action(edit_menu, "Select &None\tEsc", None, lambda: self.on_selection(""))
+
+        create_menu = self.menuBar().addMenu("&Create")
+        for key, spec in PRIMITIVES.items():
+            self._action(
+                create_menu, spec.label, None,
+                lambda _=False, k=key: self.create_primitive(k),
+            )
 
         view_menu = self.menuBar().addMenu("&View")
         for label, key, name in (
@@ -168,6 +223,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._action(
             render_menu, "&ActiveShade (X-ray viewport)", "F10", self.toggle_activeshade
         )
+        self.autoshade_action = self._action(
+            render_menu, "ActiveShade &auto-update", None, self._request_preview,
+            checkable=True, checked=True,
+        )
+        self.autoshade_action.setToolTip(
+            "Re-render continuously while the scene is edited or dragged"
+        )
         render_menu.addSeparator()
         self._action(render_menu, "Auto &Exposure (AEC)", None, self.auto_exposure)
 
@@ -177,12 +239,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self._action(help_menu, "&Graphics diagnostics", None, self.show_gl_diagnostics)
 
     def _action(
-        self, menu: QtWidgets.QMenu, text: str, shortcut: str | None, slot: Any
+        self,
+        menu: QtWidgets.QMenu,
+        text: str,
+        shortcut: str | None,
+        slot: Any,
+        *,
+        checkable: bool = False,
+        checked: bool = False,
     ) -> QtGui.QAction:
         """Create and register a menu action."""
         action = QtGui.QAction(text, self)
         if shortcut:
             action.setShortcut(QtGui.QKeySequence(shortcut))
+        if checkable:
+            action.setCheckable(True)
+            action.setChecked(checked)
         action.triggered.connect(slot)
         menu.addAction(action)
         return action
@@ -193,6 +265,7 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.setMovable(False)
 
         self.mode_group = QtGui.QActionGroup(self)
+        self.mode_actions: dict[str, QtGui.QAction] = {}
         for label, mode, key in (
             ("Select", "select", "Q"), ("Move", "move", "W"),
             ("Rotate", "rotate", "E"), ("Scale", "scale", "R"),
@@ -203,6 +276,17 @@ class MainWindow(QtWidgets.QMainWindow):
             action.triggered.connect(lambda _=False, m=mode: self.set_gizmo_mode(m))
             self.mode_group.addAction(action)
             bar.addAction(action)
+            self.mode_actions[mode] = action
+
+        bar.addSeparator()
+        self.space_combo = QtWidgets.QComboBox()
+        self.space_combo.addItems(["World", "Local"])
+        self.space_combo.setToolTip("Gizmo reference coordinate system (X)")
+        self.space_combo.currentTextChanged.connect(
+            lambda name: self.set_gizmo_space(name.lower())
+        )
+        bar.addWidget(QtWidgets.QLabel(" Reference "))
+        bar.addWidget(self.space_combo)
 
         bar.addSeparator()
         self.shading_combo = QtWidgets.QComboBox()
@@ -234,20 +318,30 @@ class MainWindow(QtWidgets.QMainWindow):
         """Wire signals between panels."""
         self.viewport.selectionChanged.connect(self.on_selection)
         self.viewport.transformDragFinished.connect(self.on_transform_drag)
+        self.viewport.transformChanging.connect(self.on_transform_changing)
         self.viewport.statusMessage.connect(self.status_message.setText)
         self.viewport.cameraChanged.connect(self._update_status)
+        self.viewport.contextMenuRequested.connect(self.show_viewport_menu)
+        self.viewport.materialDropped.connect(self.assign_material)
+        self.viewport.deleteRequested.connect(self.delete_selected)
+        self.viewport.cloneRequested.connect(self.clone_selected)
+        self.viewport.renameRequested.connect(self.rename_selected)
+        self.viewport.visibilityRequested.connect(self.set_selection_hidden)
 
         self.scene_explorer.selectionChanged.connect(self.on_selection)
+        self.scene_explorer.sceneEdited.connect(self.on_scene_edited)
+        self.scene_explorer.materialDropped.connect(self.assign_material)
+        self.scene_explorer.deleteRequested.connect(self.delete_selected)
+        self.scene_explorer.renameRequested.connect(self.rename_selected)
+
         self.command_panel.renderRequested.connect(self.render_now)
         self.command_panel.sceneEdited.connect(self.on_scene_edited)
+        self.command_panel.objectCreated.connect(self.on_object_created)
         self.material_editor.materialChanged.connect(self.on_scene_edited)
+        self.render_view.invert_check.toggled.connect(self.set_xray_invert)
 
-        self.command_panel.grid_check.toggled.connect(
-            lambda on: (setattr(self.viewport, "show_grid", on), self.viewport.update())
-        )
-        self.command_panel.edged_check.toggled.connect(
-            lambda on: (setattr(self.viewport, "edged_faces", on), self.viewport.update())
-        )
+        self.command_panel.grid_check.toggled.connect(self._set_show_grid)
+        self.command_panel.edged_check.toggled.connect(self._set_edged_faces)
         self.command_panel.shading_combo.currentTextChanged.connect(self.set_shading)
         self.command_panel.snap_check.toggled.connect(
             lambda on: setattr(self.viewport, "snap_enabled", on)
@@ -262,20 +356,41 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda v: setattr(self.viewport, "angle_snap_deg", v)
         )
 
-    # ------------------------------------------------------------------ actions
+    # ------------------------------------------------------------------ selection
     def on_selection(self, node_id: str) -> None:
         """Synchronise selection across viewport, explorer and Modify panel."""
         self.viewport.selected_id = node_id or None
         self.scene_explorer.select(node_id)
         self.command_panel.set_node(node_id or None)
+        node = self.scene.get(node_id) if node_id else None
+        if isinstance(node, MeshNode):
+            self.material_editor.select_material(
+                self.scene.materials[node.material_index].name
+            )
         self.viewport.update()
         self._update_status()
 
+    def on_object_created(self, node_id: str) -> None:
+        """Select a freshly created object so it can be moved straight away."""
+        self.on_selection(node_id)
+        self.status_message.setText(f"Created {self.scene[node_id].name}")
+
+    def selected_node(self) -> Node | None:
+        """The currently selected node, if any."""
+        return self.scene.get(self.viewport.selected_id or "")
+
+    # ------------------------------------------------------------------ editing
     def on_transform_drag(self, node_id: str, transform: Any) -> None:
         """Commit a viewport gizmo drag as one undoable command (section 10.4)."""
         self.stack.execute(TransformCommand(node_id, transform))
         self.command_panel.set_node(node_id)
         self.on_scene_edited()
+
+    def on_transform_changing(self, node_id: str) -> None:
+        """Live feedback during a drag: numeric readout and ActiveShade preview."""
+        self.command_panel.set_node(node_id)
+        self._update_status()
+        self.schedule_preview()
 
     def on_scene_edited(self) -> None:
         """Refresh dependent panels and re-render the preview."""
@@ -286,13 +401,197 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.update()
         self._update_status()
         self._update_undo_actions()
-        if self.viewport.shading is ShadingMode.XRAY:
-            self.renderer.notify_interaction()
+        self.schedule_preview()
 
+    def assign_material(self, node_id: str, name: str) -> None:
+        """Assign a material to a mesh -- the target of both drag-and-drop paths."""
+        node = self.scene.get(node_id)
+        if not isinstance(node, MeshNode):
+            return
+        self.stack.execute(SetMaterialCommand(node_id, name))
+        self.status_message.setText(f"{node.name}: material {name}")
+        self.on_scene_edited()
+
+    def delete_selected(self) -> None:
+        """Del: remove the selected object."""
+        node = self.selected_node()
+        if node is None:
+            return
+        if isinstance(node, (SourceNode, DetectorNode)):
+            QtWidgets.QMessageBox.information(
+                self, "Cannot delete",
+                "The source and detector define the projection geometry and cannot be "
+                "deleted. Edit them in the Modify panel instead.",
+            )
+            return
+        name = node.name
+        self.stack.execute(RemoveNodeCommand(node.node_id))
+        self.on_selection("")
+        self.on_scene_edited()
+        self.status_message.setText(f"Deleted {name}")
+
+    def clone_selected(self) -> None:
+        """Ctrl+D: duplicate the selected object in place.
+
+        The copy is shallow on purpose: vertex and face arrays are never mutated, so
+        cloning a 60k-triangle mesh shares its geometry instead of duplicating it.
+        """
+        node = self.selected_node()
+        if node is None or isinstance(node, (SourceNode, DetectorNode)):
+            return
+        clone = copy.copy(node)
+        clone.node_id = new_node_id("node")
+        clone.transform = node.transform.copy()
+        clone.metadata = dict(node.metadata)
+        clone.name = _unique_name(self.scene, node.name)
+        self.stack.execute(AddNodeCommand(clone))
+        self.on_scene_edited()
+        self.on_selection(clone.node_id)
+        self.status_message.setText(f"Cloned {node.name} -> {clone.name}")
+
+    def rename_selected(self) -> None:
+        """F2: rename the selected object."""
+        node = self.selected_node()
+        if node is None:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(
+            self, "Rename object", "Name:", QtWidgets.QLineEdit.EchoMode.Normal, node.name
+        )
+        if not ok or not name.strip() or name == node.name:
+            return
+        self.stack.execute(
+            SetAttributeCommand(node.node_id, "name", name.strip(), ChangeKind.NAME)
+        )
+        self.on_scene_edited()
+
+    def set_selection_hidden(self, hidden: bool) -> None:
+        """H / Alt+H: hide the selection, or unhide everything."""
+        if not hidden:
+            self.scene_explorer.show_all()
+            self.status_message.setText("All objects shown")
+            return
+        node = self.selected_node()
+        if node is None:
+            return
+        from xraysim.core.commands import SetVisibilityCommand
+
+        self.stack.execute(SetVisibilityCommand(node.node_id, False))
+        self.on_scene_edited()
+        self.status_message.setText(f"Hid {node.name}")
+
+    def create_primitive(self, key: str) -> None:
+        """Add a primitive with its default dimensions, from a menu."""
+        self.command_panel.setCurrentIndex(0)
+        self.command_panel.create_primitive_by_key(key)
+
+    # ------------------------------------------------------------------ context menu
+    def show_viewport_menu(self, global_pos: QtCore.QPoint) -> None:
+        """The viewport right-click menu -- this application's answer to the quad menu."""
+        menu = QtWidgets.QMenu(self)
+        node = self.selected_node()
+
+        if node is not None:
+            header = menu.addAction(f"{node.name}   [{node.kind.value}]")
+            header.setEnabled(False)
+            menu.addSeparator()
+
+        for label, mode, key in (
+            ("Select", "select", "Q"), ("Move", "move", "W"),
+            ("Rotate", "rotate", "E"), ("Scale", "scale", "R"),
+        ):
+            action = menu.addAction(f"{label}\t{key}")
+            action.setCheckable(True)
+            action.setChecked(self.viewport.gizmo_mode == mode)
+            action.triggered.connect(lambda _=False, m=mode: self.set_gizmo_mode(m))
+        menu.addSeparator()
+
+        if node is not None:
+            if isinstance(node, MeshNode):
+                materials = menu.addMenu("Assign Material")
+                for name in self.scene.materials.names:
+                    entry = materials.addAction(name)
+                    entry.triggered.connect(
+                        lambda _=False, n=name, i=node.node_id: self.assign_material(i, n)
+                    )
+                materials.addSeparator()
+                more = materials.addAction("Other preset...")
+                more.triggered.connect(lambda _=False, i=node.node_id: self._assign_preset(i))
+
+            zoom = menu.addAction("Zoom to Selection\tZ")
+            zoom.triggered.connect(lambda: self.viewport.zoom_extents(all_objects=False))
+            isolate = menu.addAction("Isolate")
+            isolate.triggered.connect(
+                lambda _=False, i=node.node_id: self.scene_explorer.isolate(i)
+            )
+            hide = menu.addAction("Hide\tH")
+            hide.triggered.connect(lambda: self.set_selection_hidden(True))
+            menu.addSeparator()
+            clone = menu.addAction("Clone\tCtrl+D")
+            clone.triggered.connect(self.clone_selected)
+            rename = menu.addAction("Rename\tF2")
+            rename.triggered.connect(self.rename_selected)
+            delete = menu.addAction("Delete\tDel")
+            delete.triggered.connect(self.delete_selected)
+            menu.addSeparator()
+
+        create = menu.addMenu("Create")
+        for key, spec in PRIMITIVES.items():
+            entry = create.addAction(spec.label)
+            entry.triggered.connect(lambda _=False, k=key: self.create_primitive(k))
+
+        views = menu.addMenu("View")
+        for label, name in (
+            ("Top\tT", "top"), ("Left\tL", "left"),
+            ("Front\tF", "front"), ("Perspective\tP", "perspective"),
+        ):
+            entry = views.addAction(label)
+            entry.triggered.connect(lambda _=False, n=name: self.set_view(n))
+        views.addSeparator()
+        extents = views.addAction("Zoom Extents All\tCtrl+Shift+Z")
+        extents.triggered.connect(lambda: self.viewport.zoom_extents(all_objects=True))
+
+        shading = menu.addMenu("Shading")
+        for shade in ShadingMode:
+            shade_action = shading.addAction(shade.value)
+            shade_action.setCheckable(True)
+            shade_action.setChecked(self.viewport.shading is shade)
+            shade_action.triggered.connect(lambda _=False, v=shade.value: self.set_shading(v))
+
+        menu.addSeparator()
+        show_all = menu.addAction("Show All")
+        show_all.triggered.connect(self.scene_explorer.show_all)
+        undo = menu.addAction(f"Undo {self.stack.undo_label}".strip() + "\tCtrl+Z")
+        undo.setEnabled(self.stack.can_undo)
+        undo.triggered.connect(self.undo)
+
+        menu.exec(global_pos)
+
+    def _assign_preset(self, node_id: str) -> None:
+        """Pick a shipped preset not yet in the scene and assign it."""
+        from xraysim.materials.presets import preset_names
+
+        name, ok = QtWidgets.QInputDialog.getItem(
+            self, "Assign material", "Preset:", preset_names(), 0, False
+        )
+        if ok and name:
+            self.assign_material(node_id, name)
+
+    # ------------------------------------------------------------------ viewport modes
     def set_gizmo_mode(self, mode: str) -> None:
         """Q / W / E / R."""
         self.viewport.gizmo_mode = mode
-        self.status_mode.setText(f"Mode: {mode}")
+        action = self.mode_actions.get(mode)
+        if action is not None and not action.isChecked():
+            action.setChecked(True)
+        self.viewport.update()
+        self._update_status()
+
+    def set_gizmo_space(self, space: str) -> None:
+        """World or local reference frame for the gizmo."""
+        self.viewport.gizmo_space = space
+        target = space.capitalize()
+        if self.space_combo.currentText() != target:
+            self.space_combo.setCurrentText(target)
         self.viewport.update()
 
     def set_shading(self, name: str) -> None:
@@ -318,11 +617,26 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.set_shading(target)
 
+    def _set_show_grid(self, on: bool) -> None:
+        self.viewport.show_grid = on
+        self.viewport.update()
+
+    def _set_edged_faces(self, on: bool) -> None:
+        self.viewport.edged_faces = on
+        self.viewport.update()
+
+    def set_xray_invert(self, invert: bool) -> None:
+        """Keep ActiveShade's polarity in step with the Render View."""
+        self.viewport.xray_invert = invert
+        if self.viewport.shading is ShadingMode.XRAY:
+            self.viewport.update()
+
     def set_view(self, name: str) -> None:
         """Standard camera views."""
         self.viewport.camera.set_standard_view(name)
         self.viewport.update()
 
+    # ------------------------------------------------------------------ undo
     def undo(self) -> None:
         """Ctrl+Z."""
         if self.stack.undo():
@@ -389,13 +703,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.command_panel.scene = scene
         self.command_panel.stack = self.stack
 
-        self.renderer = ProgressiveRenderer(
-            scene,
-            base_settings=RenderSettings(
-                aovs=("intensity", "object_id"), resolution_scale=0.5
-            ),
-            on_result=self._on_render_result_threadsafe,
-        )
+        self.renderer = self._make_renderer(scene)
         self.renderer.start()
         self.on_scene_edited()
         self.viewport.zoom_extents(all_objects=True)
@@ -462,6 +770,49 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_message.setText(f"Wrote {out.name} + sidecar JSON")
 
     # ------------------------------------------------------------------ rendering
+    def _make_renderer(self, scene: Scene) -> ProgressiveRenderer:
+        """Build the progressive renderer with the interactive rung pinned.
+
+        Pinning the preview settings keeps ActiveShade responsive: F9 raises the full
+        render to the detector's native resolution without dragging the preview up with
+        it (section 7.4).
+        """
+        return ProgressiveRenderer(
+            scene,
+            base_settings=RenderSettings(
+                aovs=("intensity", "lambda", "object_id"),
+                subsamples=1,
+                resolution_scale=1.0,
+            ),
+            on_result=self._on_render_result_threadsafe,
+            on_error=lambda exc: logger.error("render failed: %s", exc),
+        )
+
+    def _preview_settings(self) -> RenderSettings:
+        """Settings for the interactive ActiveShade rung."""
+        return RenderSettings(
+            aovs=("intensity", "object_id"),
+            subsamples=1,
+            resolution_scale=PREVIEW_SCALE,
+            apply_noise=False,
+            apply_postproc=False,
+            apply_mtf=False,
+        )
+
+    def schedule_preview(self) -> None:
+        """Ask for a preview render soon, coalescing bursts of edits."""
+        if not self.autoshade_action.isChecked():
+            return
+        if not (self.viewport.shading is ShadingMode.XRAY or self.dock_render.isVisible()):
+            return
+        if not self._preview_timer.isActive():
+            self._preview_timer.start()
+
+    def _request_preview(self) -> None:
+        """Queue one interactive render, cancelling any full render in flight."""
+        self.renderer.interactive_settings = self._preview_settings()
+        self.renderer.notify_interaction()
+
     def render_now(self) -> None:
         """F9: full-quality render into the Render View."""
         self.renderer.base_settings = RenderSettings(
@@ -495,8 +846,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_render_result(self, result: Any, quality: RenderQuality) -> None:
         """UI-thread render result handler."""
         self.render_view.set_result(result)
-        if self.viewport.shading is ShadingMode.XRAY:
-            self.viewport.set_xray_image(np.asarray(result.intensity))
+        self.viewport.set_xray_image(
+            np.asarray(result.intensity),
+            object_id=result.aovs.object_id,
+            object_ids=result.aovs.object_ids,
+        )
         stats = self.renderer.stats
         self.status_fps.setText(
             f"{quality.value}: {stats.get('last_seconds', 0) * 1e3:.0f} ms "
@@ -518,31 +872,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status_geometry.setText(
                 f"SID {sid:.0f} mm | SOD {sod:.0f} mm | mag {mag:.3f}"
             )
-        target = self.viewport.camera.target
-        self.status_mode.setText(
-            f"Mode: {self.viewport.gizmo_mode} | pivot ({target[0]:.0f}, "
-            f"{target[1]:.0f}, {target[2]:.0f}) mm"
-        )
+        node = self.selected_node()
+        if node is not None:
+            position = node.transform.translation
+            self.status_mode.setText(
+                f"{self.viewport.gizmo_mode} [{self.viewport.gizmo_space}] | "
+                f"{node.name} ({position[0]:.1f}, {position[1]:.1f}, {position[2]:.1f}) mm"
+            )
+        else:
+            target = self.viewport.camera.target
+            self.status_mode.setText(
+                f"{self.viewport.gizmo_mode} [{self.viewport.gizmo_space}] | "
+                f"pivot ({target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f}) mm"
+            )
 
     def show_shortcuts(self) -> None:
         """The section 10.3 shortcut table."""
-        QtWidgets.QMessageBox.information(
-            self, "Shortcuts",
-            "MMB drag           Pan\n"
-            "Alt + MMB          Orbit\n"
-            "Ctrl + Alt + MMB   Zoom\n"
-            "Wheel              Zoom (cursor-centred)\n"
-            "Z                  Zoom extents (selection)\n"
-            "Ctrl+Shift+Z       Zoom extents all\n"
-            "Q / W / E / R      Select / Move / Rotate / Scale\n"
-            "S / A              Toggle snap / angle snap\n"
-            "G                  Toggle grid\n"
-            "F3 / F4            Wireframe / edged faces\n"
-            "T / L / F / P      Top / Left / Front / Perspective\n"
-            "Ctrl+Z / Ctrl+Y    Undo / Redo\n"
-            "Space              Lock selection\n"
-            "F9 / F10           Render / ActiveShade",
-        )
+        QtWidgets.QMessageBox.information(self, "Shortcuts", SHORTCUTS)
 
     def show_limitations(self) -> None:
         """Surface the honest caveats in the UI, not only in the docs."""
@@ -588,8 +934,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Shut the render thread down cleanly."""
+        self._preview_timer.stop()
         self.renderer.stop()
         super().closeEvent(event)
+
+
+def _unique_name(scene: Scene, base: str) -> str:
+    """A scene-unique display name derived from ``base``."""
+    existing = {node.name for node in scene}
+    stem = base.rstrip("0123456789") or base
+    for i in range(2, 1000):
+        candidate = f"{stem}{i:02d}"
+        if candidate not in existing:
+            return candidate
+    return f"{base}_copy"
 
 
 def _default_scene() -> Scene:

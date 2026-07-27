@@ -110,16 +110,40 @@ view, and X-ray as a viewport shading mode (ActiveShade).
 | Input | Action |
 |---|---|
 | MMB drag | Pan |
-| Alt + MMB | Orbit |
-| Ctrl + Alt + MMB | Zoom |
+| Alt + MMB, Alt + LMB | Orbit |
+| Ctrl + Alt + MMB/LMB | Zoom |
 | Wheel | Zoom (cursor-centred) |
+| RMB | Context menu (mode, materials, create, views, isolate, clone, delete) |
 | Q / W / E / R | Select / Move / Rotate / Scale |
+| X | Toggle the gizmo between world and local axes |
+| Del / Ctrl+D / F2 | Delete / clone / rename the selection |
+| H / Alt+H | Hide the selection / unhide everything |
+| Esc | Cancel a gizmo drag, then clear the selection |
 | Z / Ctrl+Shift+Z | Zoom extents (selection / all) |
 | S / A / G | Snap / angle snap / grid |
 | F3 / F4 | Wireframe / edged faces |
 | T / L / F / P | Top / Left / Front / Perspective |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | F9 / F10 | Render / ActiveShade |
+
+The gizmo holds a constant pixel size at any zoom and solves each drag against the
+cursor's *absolute* position, so the handle you grabbed stays under the pointer instead of
+drifting; axis, plane and screen-space handles are all pickable, RMB or Esc cancels a drag
+in progress, and one drag becomes one undo step. In ActiveShade the render is letterboxed
+to the detector's physical aspect ratio rather than stretched to the viewport, and clicks
+select through the `object_id` AOV, so you pick the object the ray actually hit.
+
+Materials drag from the Material Editor list onto an object in either the viewport or the
+Scene Explorer; the drop target highlights as you pass over it. Editing a material, moving
+an object or dropping a new material re-renders ActiveShade continuously (at reduced
+resolution while you drag, full quality once you let go).
+
+The Create tab is generated from the primitive library in
+`xraysim/geometry/primitives.py` — box, slab, sphere, ellipsoid, cylinder, tube, cone,
+capsule, torus, wedge, pyramid and a parameterised step wedge for beam-hardening work.
+Every primitive is watertight and outward-wound, which is what lets the attenuation sweep
+take its fast path. Adding an entry to that table adds the shape to the GUI with an
+editable parameter rollout and no widget code.
 
 Docks: Scene Explorer, Material Editor (with log-log μ(E) plots and the source spectrum
 overlaid), X-ray Render View, Mesh Health, Log.

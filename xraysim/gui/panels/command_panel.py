@@ -25,6 +25,7 @@ from xraysim.core.commands import (
 from xraysim.core.events import ChangeKind
 from xraysim.core.nodes import MeshNode
 from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz
+from xraysim.geometry.primitives import PRIMITIVES
 from xraysim.materials.presets import preset_names
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -70,6 +71,7 @@ class CommandPanel(QtWidgets.QTabWidget):
 
     renderRequested = QtCore.Signal()
     sceneEdited = QtCore.Signal()
+    objectCreated = QtCore.Signal(str)
 
     def __init__(
         self, scene: Scene, stack: CommandStack, parent: QtWidgets.QWidget | None = None
@@ -78,6 +80,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.scene = scene
         self.stack = stack
         self.node_id: str | None = None
+        self._primitive_key = "box"
         self._updating = False
 
         self.setTabPosition(QtWidgets.QTabWidget.TabPosition.North)
@@ -89,19 +92,56 @@ class CommandPanel(QtWidgets.QTabWidget):
 
     # ------------------------------------------------------------------ Create
     def _build_create(self) -> QtWidgets.QWidget:
-        """Primitive and asset creation."""
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
+        """Primitive and asset creation.
+
+        The object-type grid and the parameter rollout are both generated from
+        :data:`~xraysim.geometry.primitives.PRIMITIVES`, so a new primitive appears here
+        complete with its own dimensions without any widget code.
+        """
+        page = QtWidgets.QScrollArea()
+        page.setWidgetResizable(True)
+        inner = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(inner)
         layout.setContentsMargins(6, 6, 6, 6)
 
-        primitives = Rollout("Primitives")
-        for label, kind in (
-            ("Box", "box"), ("Sphere", "sphere"), ("Cylinder", "cylinder"),
-        ):
-            button = QtWidgets.QPushButton(label)
-            button.clicked.connect(lambda _=False, k=kind: self._create_primitive(k))
-            primitives.body.addRow(button)
-        layout.addWidget(primitives)
+        types = Rollout("Object Type")
+        grid_host = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(grid_host)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(3)
+        self._type_buttons: dict[str, QtWidgets.QPushButton] = {}
+        for i, (key, spec) in enumerate(PRIMITIVES.items()):
+            button = QtWidgets.QPushButton(spec.label)
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setToolTip(spec.description or f"Create a {spec.label.lower()}")
+            button.clicked.connect(lambda _=False, k=key: self._select_primitive(k))
+            grid.addWidget(button, i // 2, i % 2)
+            self._type_buttons[key] = button
+        types.body.addRow(grid_host)
+        layout.addWidget(types)
+
+        self.create_rollout = Rollout("Parameters")
+        self._param_host = QtWidgets.QWidget()
+        self._param_form = QtWidgets.QFormLayout(self._param_host)
+        self._param_form.setContentsMargins(0, 0, 0, 0)
+        self._param_form.setSpacing(4)
+        self._param_widgets: dict[str, QtWidgets.QAbstractSpinBox] = {}
+        self.create_rollout.body.addRow(self._param_host)
+
+        self.create_name = QtWidgets.QLineEdit()
+        self.create_name.setPlaceholderText("(automatic)")
+        self.create_rollout.body.addRow("Name", self.create_name)
+
+        self.create_material = QtWidgets.QComboBox()
+        self.create_material.addItems(preset_names())
+        self.create_rollout.body.addRow("Material", self.create_material)
+
+        create_button = QtWidgets.QPushButton("Add to Scene")
+        create_button.setStyleSheet("font-weight: bold; padding: 5px;")
+        create_button.clicked.connect(self._create_primitive)
+        self.create_rollout.body.addRow(create_button)
+        layout.addWidget(self.create_rollout)
 
         assets = Rollout("Import")
         mesh_button = QtWidgets.QPushButton("Import Mesh (OBJ/STL/PLY)...")
@@ -113,33 +153,85 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(assets)
 
         layout.addStretch(1)
+        page.setWidget(inner)
+        self._select_primitive("box")
         return page
 
-    def _create_primitive(self, kind: str) -> None:
-        """Add an analytic primitive, useful for phantoms and quick tests."""
-        import trimesh
+    def _select_primitive(self, key: str) -> None:
+        """Show the parameter form for one primitive."""
+        spec = PRIMITIVES[key]
+        self._primitive_key = key
+        self._type_buttons[key].setChecked(True)
 
+        while self._param_form.count():
+            item = self._param_form.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._param_widgets.clear()
+
+        for parameter in spec.parameters:
+            box: QtWidgets.QAbstractSpinBox
+            if parameter.integer:
+                box = QtWidgets.QSpinBox()
+                box.setRange(int(parameter.minimum), int(parameter.maximum))
+                box.setValue(int(parameter.default))
+            else:
+                box = _spin(parameter.minimum, parameter.maximum, 1.0, 3)
+                box.setValue(float(parameter.default))
+            box.setKeyboardTracking(False)
+            if parameter.unit:
+                box.setSuffix(f" {parameter.unit}")
+            self._param_form.addRow(parameter.label, box)
+            self._param_widgets[parameter.key] = box
+
+        index = self.create_material.findText(spec.material)
+        if index >= 0:
+            self.create_material.setCurrentIndex(index)
+        self.create_name.setPlaceholderText(f"(automatic: {spec.label.lower()})")
+
+    def create_primitive_by_key(self, key: str) -> None:
+        """Create a primitive with its default dimensions, from a menu."""
+        self._select_primitive(key)
+        self.create_name.clear()
+        self._create_primitive()
+
+    def _unique_name(self, base: str) -> str:
+        """A scene-unique display name derived from ``base``."""
+        existing = {node.name for node in self.scene}
+        if base not in existing:
+            return base
+        for i in range(2, 1000):
+            candidate = f"{base}{i:02d}"
+            if candidate not in existing:
+                return candidate
+        return f"{base}_{len(self.scene)}"
+
+    def _create_primitive(self) -> None:
+        """Add the configured primitive, useful for phantoms and quick tests."""
         from xraysim.core.commands import AddNodeCommand
-        from xraysim.geometry.mesh_health import assess_mesh
+        from xraysim.geometry.primitives import make_primitive_node
 
-        if kind == "box":
-            mesh = trimesh.creation.box(extents=[100.0, 100.0, 100.0])
-        elif kind == "sphere":
-            mesh = trimesh.creation.icosphere(subdivisions=4, radius=50.0)
-        else:
-            mesh = trimesh.creation.cylinder(radius=40.0, height=120.0, sections=64)
+        spec = PRIMITIVES[self._primitive_key]
+        params: dict[str, float] = {}
+        for key, widget in self._param_widgets.items():
+            params[key] = float(widget.value())  # type: ignore[attr-defined]
 
-        index = self.scene.materials.ensure("Water")
-        node = MeshNode(
-            name=f"{kind}_{len(self.scene) + 1}",
-            vertices=np.asarray(mesh.vertices, dtype=np.float32),
-            faces=np.asarray(mesh.faces, dtype=np.int32),
-            material_index=index,
-            priority=self.scene.materials[index].priority,
-        )
-        node.health = assess_mesh(node.vertices, node.faces, check_self_intersections=False)
+        name = self.create_name.text().strip() or spec.label.lower().replace(" ", "_")
+        try:
+            node = make_primitive_node(
+                self._primitive_key, name=self._unique_name(name), **params
+            )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Could not create object", str(exc))
+            return
+
+        index = self.scene.materials.ensure(self.create_material.currentText())
+        node.material_index = index
+        node.priority = self.scene.materials[index].priority
         self.stack.execute(AddNodeCommand(node))
         self.sceneEdited.emit()
+        self.objectCreated.emit(node.node_id)
 
     # ------------------------------------------------------------------ Modify
     def _build_modify(self) -> QtWidgets.QWidget:
@@ -370,9 +462,8 @@ class CommandPanel(QtWidgets.QTabWidget):
             for spin, value in zip(self.scale_spins, t.scale):
                 spin.setValue(float(value))
 
-            is_mesh = isinstance(node, MeshNode)
-            self.material_rollout.setVisible(is_mesh)
-            if is_mesh:
+            self.material_rollout.setVisible(isinstance(node, MeshNode))
+            if isinstance(node, MeshNode):
                 material = self.scene.materials[node.material_index]
                 index = self.material_combo.findText(material.name)
                 if index >= 0:

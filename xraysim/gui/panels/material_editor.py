@@ -11,6 +11,10 @@ physics must be inspectable:
 Composition is user-editable, and editing it invalidates only the spectral pass while
 editing density invalidates the geometry pass (section 7.3) -- the two go through
 separate commands so that distinction survives into the render cache.
+
+The material list is a drag source: a material can be dropped straight onto an object
+in the viewport or on a row in the Scene Explorer, which is far quicker than selecting
+the object and hunting for the combo box in the Modify panel.
 """
 
 from __future__ import annotations
@@ -18,15 +22,63 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from xraysim.core.units import ENERGY_GRID_KEV
+from xraysim.gui import MATERIAL_MIME_TYPE
 from xraysim.materials.material import CompositionError, Material
 from xraysim.materials.presets import preset_names
 
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.commands import CommandStack
     from xraysim.core.scene import Scene
+
+SWATCH_PX = 14
+
+
+def material_mime_data(name: str) -> QtCore.QMimeData:
+    """Drag payload carrying a material name."""
+    mime = QtCore.QMimeData()
+    mime.setData(MATERIAL_MIME_TYPE, name.encode("utf-8"))
+    mime.setText(name)
+    return mime
+
+
+class MaterialList(QtWidgets.QListWidget):
+    """The scene's material table, draggable onto objects."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.DragOnly)
+        self.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.setIconSize(QtCore.QSize(SWATCH_PX, SWATCH_PX))
+        self.setToolTip("Drag a material onto an object in the viewport or Scene Explorer")
+
+    def startDrag(self, supported: QtCore.Qt.DropAction) -> None:
+        """Start a drag carrying the selected material's name."""
+        item = self.currentItem()
+        if item is None:
+            return
+        drag = QtGui.QDrag(self)
+        drag.setMimeData(material_mime_data(item.text()))
+        icon = item.icon()
+        if not icon.isNull():
+            drag.setPixmap(icon.pixmap(SWATCH_PX * 2, SWATCH_PX * 2))
+        drag.exec(QtCore.Qt.DropAction.CopyAction)
+
+
+def _swatch(color: tuple[float, float, float]) -> QtGui.QIcon:
+    """A solid colour chip matching the object's viewport colour."""
+    pixmap = QtGui.QPixmap(SWATCH_PX, SWATCH_PX)
+    pixmap.fill(
+        QtGui.QColor.fromRgbF(
+            float(np.clip(color[0], 0.0, 1.0)),
+            float(np.clip(color[1], 0.0, 1.0)),
+            float(np.clip(color[2], 0.0, 1.0)),
+        )
+    )
+    return QtGui.QIcon(pixmap)
 
 
 class MaterialEditor(QtWidgets.QWidget):
@@ -56,6 +108,11 @@ class MaterialEditor(QtWidgets.QWidget):
         layout.addLayout(top)
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+
+        self.list = MaterialList()
+        self.list.setMaximumHeight(120)
+        self.list.currentRowChanged.connect(self._on_list_row)
+        splitter.addWidget(self.list)
 
         self.plot = self._build_plot()
         splitter.addWidget(self.plot)
@@ -104,7 +161,7 @@ class MaterialEditor(QtWidgets.QWidget):
         lower_layout.addWidget(derived_box, 1)
 
         splitter.addWidget(lower)
-        splitter.setSizes([320, 240])
+        splitter.setSizes([110, 300, 240])
         layout.addWidget(splitter)
 
         self.refresh()
@@ -141,6 +198,13 @@ class MaterialEditor(QtWidgets.QWidget):
             self.combo.addItems(self.scene.materials.names)
             index = self.combo.findText(current)
             self.combo.setCurrentIndex(max(index, 0))
+
+            self.list.clear()
+            for material in self.scene.materials:
+                item = QtWidgets.QListWidgetItem(_swatch(material.color), material.name)
+                item.setToolTip(f"{material.name}  --  {material.density:.4f} g/cm3")
+                self.list.addItem(item)
+            self.list.setCurrentRow(self.combo.currentIndex())
         finally:
             self._updating = False
         self._on_select()
@@ -149,11 +213,25 @@ class MaterialEditor(QtWidgets.QWidget):
         """Index of the selected material in the scene table."""
         return max(self.combo.currentIndex(), 0)
 
+    def select_material(self, name: str) -> None:
+        """Show a material by name, if the scene has it."""
+        index = self.combo.findText(name)
+        if index >= 0:
+            self.combo.setCurrentIndex(index)
+
+    def _on_list_row(self, row: int) -> None:
+        """Keep the list and the combo box showing the same material."""
+        if self._updating or row < 0:
+            return
+        self.combo.setCurrentIndex(row)
+
     def _on_select(self) -> None:
         """Populate the editors and plots for the selected material."""
         if not len(self.scene.materials):
             return
         material = self.scene.materials[self._current_index()]
+        if not self._updating and self.list.currentRow() != self._current_index():
+            self.list.setCurrentRow(self._current_index())
 
         self._updating = True
         try:
