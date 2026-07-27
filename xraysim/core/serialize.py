@@ -22,15 +22,13 @@ import numpy as np
 from xraysim.core.events import ChangeKind, SceneChanged
 from xraysim.core.logging_config import get_logger
 from xraysim.core.nodes import DetectorNode, MeshNode, SourceNode, VolumeNode
-from xraysim.core.scene import Scene
+from xraysim.core.scene import SCENE_FORMAT_VERSION, Scene
 from xraysim.core.transform import Transform
 from xraysim.materials.database import MaterialDatabase
 
 __all__ = ["SCENE_FORMAT_VERSION", "load_scene", "save_scene", "scene_from_dict", "scene_to_dict"]
 
 logger = get_logger(__name__)
-
-SCENE_FORMAT_VERSION = 1
 
 
 class MissingAssetError(FileNotFoundError):
@@ -91,9 +89,17 @@ def scene_from_dict(
             version, SCENE_FORMAT_VERSION,
         )
 
+    from xraysim.core.settings.storage import flatten
+
     scene = Scene(materials=MaterialDatabase.from_dict(data.get("materials", {})))
     scene.name = str(data.get("name", "untitled"))
     scene.metadata = dict(data.get("metadata", {}))
+    # Scene-tier settings (spec v2 section 5.1). Kept as plain data on the Scene; the
+    # GUI pushes them into the SCENE layer of the settings store when it opens a scene.
+    settings_block = data.get("settings") or {}
+    scene.settings = {
+        k: v for k, v in flatten(settings_block).items() if k != "schema_version"
+    }
     scene.changed.block(True)
     try:
         for record in data.get("nodes", []):

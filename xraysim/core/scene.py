@@ -30,9 +30,18 @@ from xraysim.core.transform import Transform, look_at_rotation
 from xraysim.materials.database import MaterialDatabase
 from xraysim.materials.material import Material
 
-__all__ = ["VIEW_DIRECTIONS", "Scene"]
+__all__ = ["SCENE_FORMAT_VERSION", "VIEW_DIRECTIONS", "Scene"]
 
 logger = get_logger(__name__)
+
+SCENE_FORMAT_VERSION = 2
+"""Scene-file schema version.
+
+* 1 -- original format.
+* 2 -- adds the scene-tier ``settings`` block (spec v2 section 5.1) and the pivot
+  fields ``pivot_offset`` on every node (section 7.1). Version 1 files load unchanged:
+  a missing ``settings`` block is empty, and a missing pivot offset is the identity.
+"""
 
 
 # Standard radiographic projections as (source-to-detector direction, detector up).
@@ -59,6 +68,15 @@ class Scene:
         self.name: str = "untitled"
         self.source_path: Path | None = None
         self.metadata: dict[str, Any] = {}
+        self.settings: dict[str, Any] = {}
+        """Scene-tier settings, flat ``{dotted path: value}`` (spec v2 section 5.1).
+
+        Viewport display state, crop boxes, transfer functions and any preference the
+        scene *overrides*. Held as plain data rather than as a live settings store so
+        that a ``Scene`` stays a pure data object: the GUI syncs this into
+        :data:`~xraysim.core.settings.Layer.SCENE` when a scene is opened, and back out
+        when it is saved.
+        """
 
     # ------------------------------------------------------------------ container
     def __len__(self) -> int:
@@ -406,14 +424,19 @@ class Scene:
     # ------------------------------------------------------------------ (de)serialise
     def to_dict(self) -> dict[str, Any]:
         """Full scene record. Geometry is referenced by path, never inlined (section 1)."""
-        return {
+        from xraysim.core.settings.storage import unflatten
+
+        record: dict[str, Any] = {
             "format": "xraysim-scene",
-            "version": 1,
+            "version": SCENE_FORMAT_VERSION,
             "name": self.name,
             "materials": self.materials.to_dict(),
             "nodes": [n.to_dict() for n in self],
             "metadata": dict(self.metadata),
         }
+        if self.settings:
+            record["settings"] = unflatten(self.settings)
+        return record
 
     def describe(self) -> str:
         """Multi-line human summary, for the CLI and the log."""

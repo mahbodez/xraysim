@@ -66,6 +66,10 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501"]
 "tools/*" = ["E501"]
+# The settings schema declares fields with setting()/group(), which *return*
+# dataclasses.field(...). RUF009 cannot see through the helper and reads them as
+# mutable call defaults; they are the sanctioned pattern, not the bug it looks for.
+"xraysim/core/settings/schema.py" = ["RUF009"]
 # SimpleITK is conventionally imported as `sitk`; the kernel module as `K`.
 "xraysim/geometry/volume_io.py" = ["N813"]
 "xraysim/render/pass_geometry.py" = ["N812"]

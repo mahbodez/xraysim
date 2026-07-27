@@ -160,6 +160,32 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_settings(args: argparse.Namespace) -> int:
+    """Show the resolved settings, or where they come from (spec v2 section 5.4)."""
+    from xraysim.core.settings import path_to_env_var, settings
+
+    store = settings()
+    if args.paths:
+        for pattern in args.paths:
+            for path in store.paths(pattern):
+                spec = store.spec(path)
+                print(f"{path}")
+                print(f"  value      {store.get(path)!r}  (from {store.source_layer(path).name})")
+                print(f"  default    {spec.default!r}")
+                print(f"  label      {spec.label}   [{spec.category}]")
+                if spec.choices:
+                    print(f"  choices    {', '.join(spec.choices)}")
+                if spec.tooltip:
+                    print(f"  tooltip    {spec.tooltip}")
+                print(f"  env        {path_to_env_var(path)}")
+        return 0
+    for path, value in store.resolved().items():
+        marker = "" if store.source_layer(path).name == "DEFAULT" else " *"
+        print(f"{path:<52s} {value!r}{marker}")
+    print("\n* = overridden. Precedence: defaults < preferences < scene < env < CLI < API")
+    return 0
+
+
 def _cmd_selfcheck(args: argparse.Namespace) -> int:
     """Report what this installation can do, honestly."""
     import platform
@@ -211,6 +237,19 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(prog="xraysim", description=__doc__)
     parser.add_argument("--log-level", default="INFO")
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="PATH=VALUE",
+        help="override a setting, e.g. --set viewport.aa.mode=fxaa (spec v2 section 5.4)",
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="ignore the user preferences file and run from schema defaults",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("materials", help="list or inspect materials")
@@ -244,13 +283,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=_cmd_sweep)
 
+    p = sub.add_parser("settings", help="show resolved settings and where they come from")
+    p.add_argument("paths", nargs="*", help="dotted paths or globs; omit to list everything")
+    p.set_defaults(func=_cmd_settings)
+
     p = sub.add_parser("selfcheck", help="report installation capabilities")
     p.set_defaults(func=_cmd_selfcheck)
 
     args = parser.parse_args(argv)
     configure_logging(args.log_level)
+    _apply_settings(args)
     result: int = args.func(args)
     return result
+
+
+def _apply_settings(args: argparse.Namespace) -> None:
+    """Load the preference tier and apply ``--set`` overrides, in precedence order."""
+    from xraysim.core.settings import load_preferences, settings
+    from xraysim.core.settings.spec import SettingsError
+
+    store = settings()
+    if not getattr(args, "no_config", False):
+        load_preferences(store)
+        store.apply_env()
+    try:
+        store.apply_cli(getattr(args, "overrides", []) or [])
+    except SettingsError as exc:
+        raise SystemExit(f"xraysim: {exc}") from exc
 
 
 if __name__ == "__main__":

@@ -550,6 +550,9 @@ def render(
             else "approximate kernel model, not a transport calculation",
         },
         "aov_summary": aov_set.summary(),
+        # Spec v2 section 5.8: the fully resolved settings, so a dataset is reproducible
+        # from its metadata alone rather than from the config files that produced it.
+        "settings": _resolved_settings(),
         "timing_seconds": {
             "geometry_pass": t_geom - t0,
             "spectral_pass": t_spec - t_geom,
@@ -572,6 +575,13 @@ def render(
         response=response,
         sidecar=sidecar,
     )
+
+
+def _resolved_settings() -> dict[str, Any]:
+    """Every effective setting, flat, for the sidecar (spec v2 section 5.8)."""
+    from xraysim.core.settings import settings
+
+    return dict(settings().resolved())
 
 
 def _object_masks(aovs: AOVSet) -> NDArray[np.uint8]:

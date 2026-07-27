@@ -31,22 +31,28 @@ from numpy.typing import NDArray
 
 __all__ = [
     "AIR_DENSITY_G_CM3",
+    "ANGLE_UNITS_DEG",
     "CM_PER_MM",
     "ENERGY_GRID_KEV",
     "E_MAX_KEV",
     "E_MIN_KEV",
     "E_STEP_KEV",
     "KEV_TO_JOULE",
+    "LENGTH_UNITS_MM",
     "MM_PER_CM",
     "N_ENERGY_BINS",
+    "UNIT_FAMILIES",
     "WATER_DENSITY_G_CM3",
     "cm_to_mm",
+    "convert_unit",
     "deg_to_rad",
     "energy_index",
     "length_from_mass_thickness",
     "mass_thickness",
     "mm_to_cm",
     "rad_to_deg",
+    "split_unit_suffix",
+    "unit_family",
 ]
 
 # --------------------------------------------------------------------------- length
@@ -155,6 +161,99 @@ def deg_to_rad(x_deg: FloatT) -> FloatT:
 def rad_to_deg(x_rad: FloatT) -> FloatT:
     """Radians -> degrees."""
     return x_rad * (180.0 / math.pi)  # type: ignore[return-value]
+
+
+# --------------------------------------------------------------------------- unit table
+# Spec v2 section 4.3: numeric fields accept unit-suffixed input ("5cm" in a millimetre
+# field yields 50). The table lives here, in the core, so the headless API and the GUI
+# widgets agree on exactly one set of conversions.
+
+LENGTH_UNITS_MM: dict[str, float] = {
+    "nm": 1e-6,
+    "um": 1e-3,
+    "µm": 1e-3,
+    "mm": 1.0,
+    "cm": 10.0,
+    "dm": 100.0,
+    "m": 1000.0,
+    "in": 25.4,
+    "inch": 25.4,
+    '"': 25.4,
+    "ft": 304.8,
+}
+"""Length units expressed in millimetres, the scene unit (section 0.3)."""
+
+ANGLE_UNITS_DEG: dict[str, float] = {
+    "deg": 1.0,
+    "°": 1.0,
+    "rad": 180.0 / math.pi,
+    "grad": 0.9,
+    "turn": 360.0,
+    "rev": 360.0,
+}
+"""Angle units expressed in degrees, the UI unit."""
+
+TIME_UNITS_MS: dict[str, float] = {"us": 1e-3, "ms": 1.0, "s": 1000.0, "sec": 1000.0}
+
+UNIT_FAMILIES: dict[str, dict[str, float]] = {
+    "length": LENGTH_UNITS_MM,
+    "angle": ANGLE_UNITS_DEG,
+    "time": TIME_UNITS_MS,
+}
+"""Named conversion families. Conversion across families is refused, not fudged."""
+
+
+def unit_family(unit: str) -> str | None:
+    """The family a unit symbol belongs to, or ``None`` if it is not a convertible unit.
+
+    Units that name a quantity with no scaling relatives -- ``kVp``, ``mAs``, ``HU``,
+    ``px``, ``g/cm3`` -- deliberately return ``None``: there is nothing to convert them
+    to, and pretending otherwise would let "5cm" silently become a tube voltage.
+    """
+    key = unit.strip()
+    for name, table in UNIT_FAMILIES.items():
+        if key in table or key.lower() in table:
+            return name
+    return None
+
+
+def convert_unit(value: float, from_unit: str, to_unit: str) -> float:
+    """Convert ``value`` between two units of the same family.
+
+    Raises
+    ------
+    ValueError
+        If the units belong to different families, or either is not a known unit.
+    """
+    source, target = from_unit.strip(), to_unit.strip()
+    if source == target:
+        return value
+    family = unit_family(source)
+    if family is None or family != unit_family(target):
+        raise ValueError(f"cannot convert {source or '(none)'} to {target or '(none)'}")
+    table = UNIT_FAMILIES[family]
+    scale_in = table.get(source, table.get(source.lower(), 1.0))
+    scale_out = table.get(target, table.get(target.lower(), 1.0))
+    return value * scale_in / scale_out
+
+
+def split_unit_suffix(text: str) -> tuple[str, str]:
+    """Split ``"1.8m"`` into ``("1.8", "m")``; returns ``(text, "")`` when there is none.
+
+    Only a *trailing* alphabetic (or degree/quote) run is considered a unit, and only
+    when something remains in front of it, so ``sqrt(2)`` and ``pi`` are left alone.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return stripped, ""
+    index = len(stripped)
+    while index > 0 and (stripped[index - 1].isalpha() or stripped[index - 1] in "°\"'"):
+        index -= 1
+    suffix = stripped[index:]
+    body = stripped[:index].strip()
+    if not suffix or not body:
+        return stripped, ""
+    return body, suffix
 
 
 def energy_index(energy_kev: float) -> int:
