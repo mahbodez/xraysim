@@ -140,6 +140,7 @@ The usual causes, in order:
 | `glXGetCurrentContext: cannot detect OpenGL context` | Qt is on Wayland/EGL, `moderngl` detects GLX | handled automatically (switches to the `xcb`/XWayland plugin) |
 | `Could not load the Qt platform plugin "xcb"` | `libxcb-cursor.so.0` missing | `sudo apt install libxcb-cursor0`, or `conda install -c conda-forge xcb-util-cursor` |
 | `libEGL warning: ... ZINK: failed to choose pdev` | noise from Mesa probing a Vulkan driver that is not configured | harmless; ignore |
+| mouse pointer invisible over the window | under xcb the *client* draws the pointer, and a conda-installed `libxcb-cursor` searches only `$CONDA_PREFIX/share/icons`, missing the system themes | handled automatically (`XCURSOR_PATH`/`XCURSOR_THEME` are set), or `sudo apt install adwaita-icon-theme` |
 
 Under WSLg the viewport runs on Mesa's `llvmpipe` software rasteriser. That is fine — the
 preview draws a handful of shaded meshes — and it does not affect X-ray render speed.

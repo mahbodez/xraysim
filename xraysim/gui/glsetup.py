@@ -33,7 +33,7 @@ from pathlib import Path
 
 from xraysim.core.logging_config import get_logger
 
-__all__ = ["GL_LIBRARY_CANDIDATES", "GLEnvironment", "prepare"]
+__all__ = ["GL_LIBRARY_CANDIDATES", "GLEnvironment", "configure_cursor_theme", "prepare"]
 
 logger = get_logger(__name__)
 
@@ -112,6 +112,106 @@ def _xcb_is_usable() -> bool:
     return _preload(_XCB_CURSOR_SONAMES) is not None
 
 
+_SYSTEM_ICON_DIRS = (
+    "/usr/share/icons",
+    "/usr/local/share/icons",
+    "/usr/share/pixmaps",
+)
+
+_CURSOR_THEME_CANDIDATES = ("default", "Adwaita", "DMZ-White", "breeze_cursors")
+
+
+def _resolve_inherits(theme_dir: Path) -> str | None:
+    """Follow a cursor theme's ``Inherits=`` to the theme that owns the bitmaps.
+
+    The ``default`` theme is normally an alias: an ``index.theme`` with nothing but
+    ``Inherits=Adwaita``. libxcb-cursor follows that itself, but only if it can find both
+    themes on its search path.
+    """
+    index = theme_dir / "index.theme"
+    if not index.exists():
+        return None
+    try:
+        for line in index.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().lower().startswith("inherits"):
+                _, _, value = line.partition("=")
+                first = value.split(",")[0].strip()
+                return first or None
+    except OSError:  # pragma: no cover - unreadable theme file
+        return None
+    return None
+
+
+def configure_cursor_theme(env: GLEnvironment) -> None:
+    """Make sure an X cursor theme is reachable, or the pointer is invisible.
+
+    Under Wayland the compositor draws the pointer, so this never matters. Under xcb the
+    *client* supplies the cursor bitmap, and if no theme is found the pointer simply does
+    not render -- with no warning of any kind.
+
+    The specific trap here: a conda-installed ``libxcb-cursor`` is built with a search
+    path rooted at the conda prefix (``$CONDA_PREFIX/share/icons``) and does **not**
+    include ``/usr/share/icons``, which is where the distribution's themes actually live.
+    So the library loads, Qt starts, and the cursor is invisible. Setting ``XCURSOR_PATH``
+    explicitly is the fix; unlike ``LD_LIBRARY_PATH`` it is read on demand, so setting it
+    here -- before any cursor is loaded -- takes effect.
+    """
+    search: list[Path] = []
+    if os.environ.get("XCURSOR_PATH"):
+        search += [Path(p) for p in os.environ["XCURSOR_PATH"].split(":") if p]
+    else:
+        home = Path.home()
+        search += [home / ".local/share/icons", home / ".icons"]
+        prefix = os.environ.get("CONDA_PREFIX") or sys.prefix
+        search.append(Path(prefix) / "share/icons")
+        search += [Path(p) for p in _SYSTEM_ICON_DIRS]
+
+    existing = [p for p in search if p.is_dir()]
+    if not existing:
+        env.notes.append("no X cursor theme directory found; the pointer may be invisible")
+        return
+
+    def has_cursors(directory: Path, theme: str) -> bool:
+        """True when this directory actually holds the theme's cursor bitmaps."""
+        return (directory / theme / "cursors").is_dir()
+
+    # Find a theme that resolves to real bitmaps, following one level of Inherits.
+    chosen: str | None = None
+    configured = os.environ.get("XCURSOR_THEME")
+    for theme in ([configured] if configured else []) + list(_CURSOR_THEME_CANDIDATES):
+        if not theme:
+            continue
+        for directory in existing:
+            if has_cursors(directory, theme):
+                chosen = theme
+                break
+            inherited = _resolve_inherits(directory / theme)
+            if inherited and any(has_cursors(d, inherited) for d in existing):
+                chosen = inherited
+                break
+        if chosen:
+            break
+
+    if chosen is None:  # last resort: any theme on the path that has bitmaps
+        for directory in existing:
+            for candidate in sorted(directory.iterdir()):
+                if candidate.is_dir() and (candidate / "cursors").is_dir():
+                    chosen = candidate.name
+                    break
+            if chosen:
+                break
+
+    os.environ["XCURSOR_PATH"] = ":".join(str(p) for p in existing)
+    if chosen:
+        os.environ.setdefault("XCURSOR_THEME", chosen)
+        env.notes.append(f"cursor theme: {chosen} (XCURSOR_PATH set to {len(existing)} dirs)")
+    else:
+        env.notes.append(
+            "no usable X cursor theme found; install one (e.g. adwaita-icon-theme) "
+            "or the mouse pointer will be invisible"
+        )
+
+
 def prepare(force_platform: str | None = None) -> GLEnvironment:
     """Configure the process so a GL viewport can actually be created.
 
@@ -133,6 +233,8 @@ def prepare(force_platform: str | None = None) -> GLEnvironment:
         env.platform = explicit
         env.notes.append("platform taken from QT_QPA_PLATFORM; not overridden")
         os.environ["QT_QPA_PLATFORM"] = explicit
+        if explicit == "xcb":
+            configure_cursor_theme(env)
         return env
 
     on_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
@@ -148,6 +250,10 @@ def prepare(force_platform: str | None = None) -> GLEnvironment:
         )
     else:
         env.platform = "wayland" if on_wayland else "xcb"
+
+    # Under xcb the client draws the pointer, so a missing theme means no pointer at all.
+    if env.platform == "xcb":
+        configure_cursor_theme(env)
 
     logger.info("GL setup: %s", env.describe().replace("\n", " | "))
     return env
