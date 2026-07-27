@@ -58,16 +58,18 @@ class RenderView(QtWidgets.QWidget):
         layout.addLayout(controls)
 
         self.label = QtWidgets.QLabel("No render yet.")
+        self.label.setObjectName("xrayImage")
         self.label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.label.setMinimumSize(256, 256)
-        self.label.setStyleSheet("background: #1a1a1a;")
         self.label.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Ignored
         )
         layout.addWidget(self.label, 1)
 
         self.status = QtWidgets.QLabel("")
-        self.status.setStyleSheet("color: #9a9a9a; font-family: monospace; font-size: 11px;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(self.status, "muted", mono=True)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
@@ -85,10 +87,9 @@ class RenderView(QtWidgets.QWidget):
         if overflow:
             parts.append(f"WARNING: {overflow} overflow px")
         self.status.setText("  |  ".join(parts))
-        self.status.setStyleSheet(
-            "color: %s; font-family: monospace; font-size: 11px;"
-            % ("#d95c4a" if overflow else "#9a9a9a")
-        )
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(self.status, "error" if overflow else "muted", mono=True)
         self._redraw()
 
     def _redraw(self) -> None:
@@ -154,7 +155,11 @@ class MeshHealthPanel(QtWidgets.QWidget):
         self.notes = QtWidgets.QPlainTextEdit()
         self.notes.setReadOnly(True)
         self.notes.setMaximumHeight(110)
-        self.notes.setStyleSheet("font-family: monospace; font-size: 11px;")
+        font = self.notes.font()
+        font.setFamily("Consolas")
+        font.setStyleHint(QtGui.QFont.StyleHint.Monospace)
+        font.setPointSize(10)
+        self.notes.setFont(font)
         layout.addWidget(self.notes)
 
         self.table.itemSelectionChanged.connect(self._show_notes)
@@ -179,7 +184,11 @@ class MeshHealthPanel(QtWidgets.QWidget):
             for col, value in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(value)
                 if col == 1 and value == "NO":
-                    item.setForeground(QtGui.QBrush(QtGui.QColor("#d95c4a")))
+                    from xraysim.gui.theme import current_colors
+
+                    item.setForeground(
+                        QtGui.QBrush(QtGui.QColor(current_colors()["error"]))
+                    )
                 self.table.setItem(row, col, item)
             self.table.item(row, 0).setData(QtCore.Qt.ItemDataRole.UserRole, node.node_id)
 
@@ -211,7 +220,11 @@ class LogPanel(QtWidgets.QPlainTextEdit):
         super().__init__(parent)
         self.setReadOnly(True)
         self.setMaximumBlockCount(2000)
-        self.setStyleSheet("font-family: monospace; font-size: 11px;")
+        font = self.font()
+        font.setFamily("Consolas")
+        font.setStyleHint(QtGui.QFont.StyleHint.Monospace)
+        font.setPointSize(10)
+        self.setFont(font)
         self.appendLine.connect(self.appendPlainText)
         self._install_handler()
 

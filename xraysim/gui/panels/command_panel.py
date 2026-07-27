@@ -364,7 +364,10 @@ class CommandPanel(QtWidgets.QTabWidget):
             "Property stack — not a geometry modifier stack.\n"
             "Geometry is rigid (specification section 1.1)."
         )
-        note.setStyleSheet("color: #9a9a9a; font-size: 11px; padding: 0 4px 4px 4px;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(note, "muted")
+        note.setProperty("pad", "hint")
         note.setWordWrap(True)
         layout.addWidget(note)
 
@@ -388,7 +391,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         for column, axis in enumerate("XYZ"):
             heading = QtWidgets.QLabel(axis)
             heading.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            heading.setStyleSheet("color: #9a9a9a; font-size: 11px;")
+            from xraysim.gui.theme import set_label_role
+
+            set_label_role(heading, "muted")
             grid.addWidget(heading, 0, column + 1)
             grid.setColumnStretch(column + 1, 1)
         for row, (label, spins) in enumerate(
@@ -428,7 +433,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         hint = QtWidgets.QLabel(
             "Higher wins where objects overlap.\nNested anatomy needs no booleans."
         )
-        hint.setStyleSheet("color: #9a9a9a; font-size: 11px;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(hint, "muted")
         hint.setWordWrap(True)
         self.priority_rollout.body.addRow(hint)
         layout.addWidget(self.priority_rollout)
@@ -511,7 +518,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.preset_combo.addItems(list(TECHNIQUES))
         self.preset_notes = QtWidgets.QLabel("")
         self.preset_notes.setWordWrap(True)
-        self.preset_notes.setStyleSheet("color: #9a9a9a; font-size: 11px;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(self.preset_notes, "muted")
         preset_rollout.body.addRow(self.preset_combo)
         preset_rollout.body.addRow(self.preset_notes)
         self.preset_combo.currentTextChanged.connect(self._on_technique_selected)
@@ -544,7 +553,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         quality_rollout = Rollout("Beam Quality")
         self.quality_label = QtWidgets.QLabel("-")
         self.quality_label.setWordWrap(True)
-        self.quality_label.setStyleSheet("font-family: monospace; font-size: 11px;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(self.quality_label, "muted", mono=True)
         quality_rollout.body.addRow(self.quality_label)
         layout.addWidget(quality_rollout)
 
@@ -597,7 +608,9 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.postproc_check = QtWidgets.QCheckBox("Cosmetic post-processing")
         self.postproc_check.setChecked(True)
         warn = QtWidgets.QLabel("post-processing is non-physical / appearance only")
-        warn.setStyleSheet("color: #d9a441; font-size: 11px;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(warn, "warning")
         self.scatter_check = QtWidgets.QCheckBox("Approximate scatter (kernel)")
         self.scatter_check.setChecked(False)
         self.scatter_check.setToolTip(
@@ -700,12 +713,10 @@ class CommandPanel(QtWidgets.QTabWidget):
             health = getattr(node, "health", None)
             self.health_rollout.setVisible(health is not None)
             if health is not None:
-                colour = {"ok": "#63b56a", "warning": "#d9a441", "error": "#d95c4a"}[
-                    health.severity
-                ]
-                self.health_label.setText(health.summary())
-                self.health_label.setStyleSheet(f"color: {colour}; font-size: 11px;")
+                from xraysim.gui.theme import set_label_role
 
+                self.health_label.setText(health.summary())
+                set_label_role(self.health_label, health.severity)
 
         finally:
             self._updating = False

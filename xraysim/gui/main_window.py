@@ -227,6 +227,24 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu.addSeparator()
         self._action(view_menu, "Zoom &Extents", "Z", lambda: self.viewport.zoom_extents(True))
         view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("&Theme")
+        self.theme_group = QtGui.QActionGroup(self)
+        self.theme_group.setExclusive(True)
+        self.theme_actions: dict[str, QtGui.QAction] = {}
+        from xraysim.gui.theme import current_theme_id, theme_labels
+
+        active = current_theme_id()
+        for theme_id, label in theme_labels():
+            action = QtGui.QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(theme_id == active)
+            action.triggered.connect(
+                lambda _=False, tid=theme_id: self.set_theme(tid)
+            )
+            self.theme_group.addAction(action)
+            theme_menu.addAction(action)
+            self.theme_actions[theme_id] = action
+        view_menu.addSeparator()
         for dock in (
             self.dock_explorer, self.dock_materials, self.dock_render,
             self.dock_health, self.dock_log, self.dock_command,
@@ -650,6 +668,17 @@ class MainWindow(QtWidgets.QMainWindow):
         """Standard camera views."""
         self.viewport.camera.set_standard_view(name)
         self.viewport.update()
+
+    def set_theme(self, theme_id: str) -> None:
+        """Apply a UI theme immediately and remember it for the next launch."""
+        from xraysim.gui.theme import apply_theme
+
+        applied = apply_theme(theme_id, persist=True)
+        action = self.theme_actions.get(applied)
+        if action is not None and not action.isChecked():
+            action.setChecked(True)
+        theme_label = action.text() if action is not None else applied
+        self.status_message.setText(f"Theme: {theme_label}")
 
     # ------------------------------------------------------------------ undo
     def undo(self) -> None:

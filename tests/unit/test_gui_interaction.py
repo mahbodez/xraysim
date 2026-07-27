@@ -573,3 +573,53 @@ class TestRenderTabPresets:
         panel.subsamples_spin.setValue(3)
         qapp.processEvents()
         assert panel.preset_combo.currentText() == "EXTREMITY"
+
+
+class TestThemeSwitching:
+    """Themes apply instantly through the application stylesheet."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_default_theme(self, qapp: QtWidgets.QApplication) -> Iterator[None]:
+        from xraysim.gui.theme import DEFAULT_THEME, apply_theme
+
+        yield
+        apply_theme(DEFAULT_THEME, persist=True)
+        qapp.processEvents()
+
+    def test_menu_lists_every_catalogued_theme(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.gui.theme import theme_ids
+
+        assert set(window.theme_actions) == set(theme_ids())
+
+    def test_set_theme_updates_stylesheet_immediately(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.gui.theme import THEMES, current_theme_id
+
+        window.set_theme("paper")
+        qapp.processEvents()
+        assert current_theme_id() == "paper"
+        assert window.theme_actions["paper"].isChecked()
+        sheet = qapp.styleSheet()
+        assert THEMES["paper"].colors["accent"] in sheet
+        assert THEMES["paper"].colors["bg"] in sheet
+
+        window.set_theme("midnight")
+        qapp.processEvents()
+        assert current_theme_id() == "midnight"
+        sheet = qapp.styleSheet()
+        assert THEMES["midnight"].colors["accent"] in sheet
+        assert THEMES["paper"].colors["bg"] not in sheet
+
+    def test_theme_choice_is_persisted(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.gui.theme import apply_theme, load_saved_theme
+
+        window.set_theme("carbon")
+        qapp.processEvents()
+        assert load_saved_theme() == "carbon"
+        apply_theme("slate", persist=True)
+        assert load_saved_theme() == "slate"

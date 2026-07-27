@@ -145,7 +145,9 @@ class SceneExplorer(QtWidgets.QWidget):
         self.tree.header().setStretchLastSection(True)
 
         self.summary = QtWidgets.QLabel()
-        self.summary.setStyleSheet("color: #9a9a9a;")
+        from xraysim.gui.theme import set_label_role
+
+        set_label_role(self.summary, "muted")
         layout.addWidget(self.summary)
 
         self.refresh()
@@ -184,11 +186,13 @@ class SceneExplorer(QtWidgets.QWidget):
                 )
                 if isinstance(node, MeshNode) and node.health is not None:
                     severity = getattr(node.health, "severity", "ok")
-                    if severity == "error":
-                        item.setForeground(0, QtGui.QBrush(QtGui.QColor("#d95c4a")))
-                        item.setToolTip(0, node.health.summary())
-                    elif severity == "warning":
-                        item.setForeground(0, QtGui.QBrush(QtGui.QColor("#d9a441")))
+                    if severity in ("error", "warning"):
+                        from xraysim.gui.theme import current_colors
+
+                        colors = current_colors()
+                        item.setForeground(
+                            0, QtGui.QBrush(QtGui.QColor(colors[severity]))
+                        )
                         item.setToolTip(0, node.health.summary())
                 item.setSelected(node.node_id == selected)
                 self.tree.addTopLevelItem(item)

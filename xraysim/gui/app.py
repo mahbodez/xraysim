@@ -60,12 +60,12 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6 import QtWidgets
 
     from xraysim.gui.main_window import MainWindow
-    from xraysim.gui.theme.dark import STYLESHEET
+    from xraysim.gui.theme import apply_theme
 
     app = QtWidgets.QApplication([sys.argv[0]])
     app.setApplicationName("xraysim")
     app.setOrganizationName("xraysim")
-    app.setStyleSheet(STYLESHEET)
+    apply_theme(persist=False)  # load saved preference; do not rewrite settings on launch
 
     scene = None
     if args.scene:
