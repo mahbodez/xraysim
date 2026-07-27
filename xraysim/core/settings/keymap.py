@@ -75,6 +75,8 @@ ACTIONS: dict[str, KeyAction] = {
         _a("edit.rename", "Rename selected", "Edit", "F2"),
         _a("edit.delete", "Delete selected", "Edit", "Del"),
         _a("edit.deselect", "Select none", "Edit", "Esc"),
+        _a("edit.select_all", "Select all", "Edit", "Ctrl+A"),
+        _a("edit.invert_selection", "Invert selection", "Edit", "Ctrl+Shift+A"),
         _a("edit.lock_selection", "Lock selection", "Edit", "Space"),
         # ---- transform ----
         _a("transform.select", "Select mode", "Transform", "Q"),

@@ -71,6 +71,7 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = [
     "PivotMode",
     "align_pivot_to_world",
+    "apply_world_delta",
     "compose_rigid",
     "geometry_from_pivot",
     "invert_rigid",
@@ -78,9 +79,14 @@ __all__ = [
     "move_pivot",
     "pivot_world",
     "principal_axes",
+    "reset_xform",
     "rigid_part",
+    "scale_about_pivot",
+    "scale_frame",
+    "selection_frame",
     "set_pivot_world",
     "transform_about_pivot",
+    "world_delta",
 ]
 
 logger = get_logger(__name__)
@@ -212,6 +218,134 @@ def offset_about_pivot(node: Node, delta_in_pivot_frame: Transform) -> tuple[Tra
     )
 
 
+# --------------------------------------------------------------------------- selections
+def world_delta(start_frame: Transform, end_frame: Transform) -> Transform:
+    """The world-space rigid motion that carries ``start_frame`` onto ``end_frame``.
+
+    A gizmo drag is naturally described this way: the widget is handed a frame, hands back
+    that frame moved, and *what actually happened* is one rigid motion of world space. It
+    is the same motion whether one object is selected or fifty, which is precisely why
+    multi-object transforms need no second implementation (section 7.7).
+    """
+    return compose_rigid(rigid_part(end_frame), invert_rigid(rigid_part(start_frame)))
+
+
+def apply_world_delta(
+    node: Node, delta: Transform, mode: PivotMode = PivotMode.NORMAL
+) -> tuple[Transform, Transform]:
+    """Apply a world-space rigid motion to one node under a pivot mode.
+
+    Returns the new ``(transform, pivot_offset)`` pair without mutating the node -- every
+    scene mutation has to go through a command (section 0, rule 2).
+
+    With a single selection and the gizmo sitting on that node's own pivot this reduces
+    exactly to :func:`transform_about_pivot` / :func:`move_pivot` / :func:`offset_about_pivot`;
+    the tests assert that equivalence rather than assuming it. Stating the motion in world
+    space instead of "in the pivot frame" also removes an ambiguity the per-node form had:
+    an "Affect Object Only" drag is solved in the *geometry* frame, which is not the pivot
+    frame once a pivot has been rotated.
+    """
+    pivot = pivot_world(node)
+    scale = node.transform.scale
+
+    if mode is PivotMode.AFFECT_PIVOT:
+        # The pivot moves, the geometry does not: M_geom is returned untouched and the
+        # offset absorbs the whole motion.
+        moved = compose_rigid(rigid_part(delta), pivot)
+        return node.transform.copy(), set_pivot_world(node, moved)
+
+    if mode is PivotMode.AFFECT_OBJECT:
+        # The geometry moves, the pivot frame stays exactly where it is.
+        geometry = compose_rigid(rigid_part(delta), rigid_part(node.transform))
+        offset = compose_rigid(invert_rigid(pivot), geometry)
+        return geometry_from_pivot(pivot, offset, scale), offset
+
+    moved = compose_rigid(rigid_part(delta), pivot)
+    return (
+        geometry_from_pivot(moved, node.pivot_offset, scale),
+        node.pivot_offset.copy(),
+    )
+
+
+def scale_about_pivot(
+    node: Node, ratio: NDArray[np.float64]
+) -> tuple[Transform, Transform]:
+    """Scale a node by ``ratio`` about its **pivot position**, keeping the pivot fixed.
+
+    Returns a new ``(transform, pivot_offset)`` pair. With the pivot at the object's own
+    origin -- the default, and every scene written before pivots existed -- this is exactly
+    ``S' = ratio * S`` and nothing else moves, so the ordinary case is unchanged.
+
+    Only the pivot's *position* is honoured, not its orientation, and that is a decision
+    rather than an oversight. Scaling along a rotated pivot's axes is the ``S . R``
+    ordering of section 7.2: it produces shear, which no TRS decomposition can hold. Axes
+    stay the object's own, so the world matrix remains ``(rigid) x (diagonal)``; the pivot
+    supplies the fixed *point* of the scaling, which is what makes "scale this vertebra
+    about the isocenter" behave.
+
+    The derivation, with ``u`` the pivot's position in the object's rotated axes: a vertex
+    at ``t + R(S v)`` must land at ``p + R(ratio * (S v - u))``, so ``S' = ratio * S`` and
+    ``t' = t + R((1 - ratio) * u)``. The pivot offset is then re-solved to keep the pivot
+    frame where it was.
+    """
+    ratio = np.asarray(ratio, dtype=np.float64).reshape(3)
+    pivot = pivot_world(node)
+    rotation = quat_to_matrix(node.transform.rotation)
+    offset_world = pivot.translation - node.transform.translation
+    u = rotation.T @ offset_world
+
+    moved = Transform(
+        translation=node.transform.translation + rotation @ ((1.0 - ratio) * u),
+        rotation=node.transform.rotation.copy(),
+        scale=np.asarray(node.transform.scale, dtype=np.float64) * ratio,
+    )
+    # Re-solve the offset rather than deriving it, so the pivot frame provably lands
+    # back where it started instead of merely being expected to.
+    return moved, set_pivot_world(_Posed(moved), pivot)
+
+
+class _Posed:
+    """The minimal duck type :func:`set_pivot_world` needs: something with a transform."""
+
+    __slots__ = ("transform",)
+
+    def __init__(self, transform: Transform) -> None:
+        self.transform = transform
+
+
+def scale_frame(node: Node) -> Transform:
+    """Where the scale gizmo sits: the pivot's *position*, in the object's own axes.
+
+    Both halves are load-bearing. The position is the pivot's, because that is the point
+    :func:`scale_about_pivot` holds fixed and the widget must be drawn where the scaling
+    actually happens. The axes are the object's, because scaling along any others is the
+    shear that section 7.2 rules out -- a gizmo drawn in the pivot's rotated axes would be
+    promising something the transform cannot represent.
+    """
+    return Transform(
+        translation=pivot_world(node).translation,
+        rotation=node.transform.rotation.copy(),
+        scale=np.asarray(node.transform.scale, dtype=np.float64).copy(),
+    )
+
+
+def selection_frame(
+    nodes: list[Node], orientation: Transform | None = None
+) -> Transform:
+    """The common frame a multi-object gizmo sits in.
+
+    Positioned at the mean of the selected pivots -- the "transform coordinate centre" --
+    and oriented by ``orientation`` (the active node's pivot, for a local-space gizmo) or
+    by the world axes. Rotating a selection then spins it about its own centre rather than
+    swinging every member around whichever object happened to be clicked last.
+    """
+    if not nodes:
+        return Transform()
+    centre = np.mean([pivot_world(n).translation for n in nodes], axis=0)
+    rotation = quat_identity() if orientation is None else orientation.rotation.copy()
+    return Transform(translation=np.asarray(centre, dtype=np.float64), rotation=rotation)
+
+
 # --------------------------------------------------------------------------- geometry
 def mesh_volume_centroid(
     vertices: NDArray[np.floating[Any]], faces: NDArray[np.integer[Any]]
@@ -271,6 +405,45 @@ def principal_axes(
     if np.linalg.det(basis) < 0:
         basis[:, 2] = -basis[:, 2]
     return centre, basis
+
+
+def reset_xform(
+    node: Node,
+) -> tuple[Transform, Transform, NDArray[np.float32], NDArray[np.int32]]:
+    """3ds Max's Reset XForm: bake rotation and scale into the mesh, keep the pivot.
+
+    Returns ``(transform, pivot_offset, vertices, faces)``.
+
+    After this the node's transform is a pure translation to where the pivot was, with
+    identity rotation, unit scale and ``P_offset = I`` -- so the pivot *is* the object
+    frame. Nothing moves in world space; the rotation and scale simply stop being stored
+    separately from the geometry.
+
+    That matters more here than in a modelling package. A phantom imported at an arbitrary
+    patient orientation and rescaled from inches carries that rotation and scale through
+    every subsequent operation: bounding boxes are looser than the mesh, non-uniform scale
+    makes "10 mm along X" mean different things for different objects, and a negative
+    scale silently inverts face winding for anything that cares which side is inside.
+    Baking removes all of it.
+
+    A negative determinant means the scale mirrored the mesh, so the winding is flipped
+    back: leaving it inverted would turn the geometry inside out for any test that uses
+    face orientation.
+    """
+    vertices = np.asarray(getattr(node, "vertices", np.zeros((0, 3))), dtype=np.float64)
+    faces = np.asarray(getattr(node, "faces", np.zeros((0, 3))), dtype=np.int32)
+    pivot = pivot_world(node)
+
+    matrix = node.transform.matrix()
+    if vertices.size:
+        baked = vertices @ matrix[:3, :3].T + matrix[:3, 3] - pivot.translation
+    else:
+        baked = vertices
+    if faces.size and float(np.linalg.det(matrix[:3, :3])) < 0.0:
+        faces = faces[:, ::-1].copy()
+
+    transform = Transform(translation=pivot.translation.copy(), rotation=quat_identity())
+    return transform, Transform(), baked.astype(np.float32), faces
 
 
 def align_pivot_to_world(node: Node) -> Transform:

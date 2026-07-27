@@ -100,6 +100,9 @@ class SceneExplorer(QtWidgets.QWidget):
     """Tree of scene objects with visibility toggles and selection."""
 
     selectionChanged = QtCore.Signal(str)
+    selectionSetChanged = QtCore.Signal(object)
+    """The whole selection as a ``list[str]``, mirroring the viewport (section 2.5)."""
+
     sceneEdited = QtCore.Signal()
     materialDropped = QtCore.Signal(str, str)
     deleteRequested = QtCore.Signal()
@@ -131,6 +134,11 @@ class SceneExplorer(QtWidgets.QWidget):
         self.tree.setColumnWidth(2, 55)
         self.tree.setAlternatingRowColors(True)
         self.tree.setRootIsDecorated(False)
+        # Ctrl-click and Shift-click here mean what they mean in every other tree, and
+        # what Ctrl-click means in the viewport (section 2.5).
+        self.tree.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
         self.tree.itemSelectionChanged.connect(self._on_selection)
         self.tree.itemChanged.connect(self._on_item_changed)
         self.tree.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
@@ -157,7 +165,7 @@ class SceneExplorer(QtWidgets.QWidget):
         self._updating = True
         try:
             needle = self.filter.text().strip().lower()
-            selected = self.selected_node_id()
+            selected = set(self.selected_node_ids())
             self.tree.clear()
             counts = {"mesh": 0, "volume": 0, "source": 0, "detector": 0}
             for node in self.scene:
@@ -194,7 +202,7 @@ class SceneExplorer(QtWidgets.QWidget):
                             0, QtGui.QBrush(QtGui.QColor(colors[severity]))
                         )
                         item.setToolTip(0, node.health.summary())
-                item.setSelected(node.node_id == selected)
+                item.setSelected(node.node_id in selected)
                 self.tree.addTopLevelItem(item)
 
             self.summary.setText(
@@ -205,34 +213,56 @@ class SceneExplorer(QtWidgets.QWidget):
             self._updating = False
 
     def select(self, node_id: str) -> None:
-        """Programmatically select a node (from a viewport pick)."""
+        """Programmatically select a single node (from a viewport pick)."""
+        self.select_many([node_id] if node_id else [])
+
+    def select_many(self, node_ids: list[str] | tuple[str, ...]) -> None:
+        """Mirror a selection set from the viewport, without echoing it back."""
+        wanted = set(node_ids)
+        last = node_ids[-1] if node_ids else None
         self._updating = True
         try:
             for i in range(self.tree.topLevelItemCount()):
                 item = self.tree.topLevelItem(i)
                 if item is None:
                     continue
-                match = item.data(0, QtCore.Qt.ItemDataRole.UserRole) == node_id
-                item.setSelected(match)
-                if match:
+                node_id = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+                item.setSelected(node_id in wanted)
+                if node_id == last:
                     self.tree.scrollToItem(item)
         finally:
             self._updating = False
 
     def selected_node_id(self) -> str | None:
-        """Currently selected node id, if any."""
-        items = self.tree.selectedItems()
-        if not items:
+        """The active selected node id, if any -- the row the keyboard focus is on."""
+        ids = self.selected_node_ids()
+        if not ids:
             return None
-        return str(items[0].data(0, QtCore.Qt.ItemDataRole.UserRole))
+        current = self.tree.currentItem()
+        if current is not None and current.isSelected():
+            return str(current.data(0, QtCore.Qt.ItemDataRole.UserRole))
+        return ids[-1]
+
+    def selected_node_ids(self) -> list[str]:
+        """Every selected node id, in tree order."""
+        return [
+            str(item.data(0, QtCore.Qt.ItemDataRole.UserRole))
+            for item in self.tree.selectedItems()
+        ]
 
     def _on_selection(self) -> None:
         """Forward tree selection to the rest of the UI."""
         if self._updating:
             return
-        node_id = self.selected_node_id()
-        if node_id:
-            self.selectionChanged.emit(node_id)
+        node_ids = self.selected_node_ids()
+        active = self.selected_node_id()
+        # The rest of the UI takes the active node from the end of the list, so the row
+        # the user actually landed on has to be there rather than wherever Qt put it.
+        if active is not None:
+            node_ids = [i for i in node_ids if i != active] + [active]
+        self.selectionSetChanged.emit(node_ids)
+        if active:
+            self.selectionChanged.emit(active)
 
     def _on_item_changed(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:
         """Visibility checkbox -- routed through the command stack (section 10.4)."""

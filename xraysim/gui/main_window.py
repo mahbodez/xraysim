@@ -52,24 +52,35 @@ from xraysim.gui.panels.hierarchy import HierarchyPanel
 from xraysim.gui.panels.material_editor import MaterialEditor
 from xraysim.gui.panels.render_view import LogPanel, MeshHealthPanel, RenderView
 from xraysim.gui.panels.scene_explorer import SceneExplorer
-from xraysim.gui.viewport.gl_viewport import GLViewport, ShadingMode
+from xraysim.gui.viewport.gl_viewport import SHADING_MODES, GLViewport, ShadingMode
 from xraysim.render.progressive import ProgressiveRenderer, RenderQuality
 
 logger = get_logger(__name__)
-
-PREVIEW_SCALE = 0.25
-"""Interactive ActiveShade resolution, as a fraction of the detector's pixel count."""
 
 PREVIEW_THROTTLE_MS = 40
 """Coalescing window for live preview requests while a gizmo is being dragged."""
 
 MOUSE_BINDINGS = """\
+  LMB click          Select (repeat clicks cycle through objects behind)
+  LMB drag           Region select
+  Ctrl + LMB         Click: add / remove one    Drag: add a region
+  Alt + LMB click    Remove from the selection
+  Ctrl + Alt + LMB   Remove a region
   MMB drag           Pan
   Alt + MMB / LMB    Orbit
   Ctrl + Alt + MMB   Zoom
   Wheel              Zoom (cursor-centred)
   RMB during a drag  Cancel the transform"""
-"""Mouse gestures are not in the keymap: they are not key sequences and are not remappable."""
+"""Mouse gestures are not in the keymap: they are not key sequences and are not remappable.
+
+Alt + LMB appears twice on purpose. Held and dragged it orbits (the alias for Alt + MMB,
+kept for hardware with no usable middle button); clicked without moving it removes an
+object from the selection, which is what it does in 3ds Max. A click and a drag are
+different gestures, so both bindings can be honoured.
+
+Region *deselect* therefore cannot have Alt + LMB drag, and takes Ctrl + Alt + LMB, which
+used to be a second binding for zoom that the wheel and Ctrl + Alt + MMB already covered.
+"""
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -98,11 +109,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.hierarchy_panel = HierarchyPanel(self.scene, self.stack)
         self.radiographic_panel = RadiographicSetupPanel(self.scene, self.stack)
         self.align_dialog: AlignDialog | None = None
+        self._syncing_selection = False
         self.scene_explorer = SceneExplorer(self.scene, self.stack)
         self.material_editor = MaterialEditor(self.scene, self.stack)
         self.render_view = RenderView()
         self.mesh_health = MeshHealthPanel(self.scene)
         self.log_panel = LogPanel()
+
+        # Created before _connect(), which applies app.* and may start it.
+        self._autosave_timer = QtCore.QTimer(self)
+        self._autosave_timer.timeout.connect(self._autosave)
 
         self._build_docks()
         self._build_menus()
@@ -224,6 +240,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._action(edit_menu, "&Rename Selected\tF2", None, self.rename_selected)
         self._action(edit_menu, "&Delete Selected\tDel", None, self.delete_selected)
         edit_menu.addSeparator()
+        self._action(edit_menu, "Select &All", "edit.select_all", self.select_all)
+        self._action(
+            edit_menu, "&Invert Selection", "edit.invert_selection", self.invert_selection
+        )
         self._action(edit_menu, "Select &None\tEsc", None, lambda: self.on_selection(""))
 
         create_menu = self.menuBar().addMenu("&Create")
@@ -404,8 +424,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         bar.addSeparator()
         self.shading_combo = QtWidgets.QComboBox()
-        self.shading_combo.addItems([m.value for m in ShadingMode])
-        self.shading_combo.currentTextChanged.connect(self.set_shading)
+        for key, label in SHADING_MODES:
+            self.shading_combo.addItem(label, key)
+        self.shading_combo.currentIndexChanged.connect(
+            lambda i: self.set_shading(str(self.shading_combo.itemData(i)))
+        )
         bar.addWidget(QtWidgets.QLabel(" Shading "))
         bar.addWidget(self.shading_combo)
 
@@ -430,10 +453,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _connect(self) -> None:
         """Wire signals between panels."""
-        self.viewport.selectionChanged.connect(self.on_selection)
+        self.viewport.selectionSetChanged.connect(self.on_selection_set)
         self.viewport.transformDragFinished.connect(self.on_transform_drag)
         self.viewport.pivotDragFinished.connect(self.on_pivot_drag)
         self.viewport.objectDragFinished.connect(self.on_object_only_drag)
+        self.viewport.selectionDragFinished.connect(self.on_selection_drag)
         self.viewport.transformChanging.connect(self.on_transform_changing)
         self.viewport.statusMessage.connect(self.status_message.setText)
         self.viewport.cameraChanged.connect(self._update_status)
@@ -444,7 +468,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.renameRequested.connect(self.rename_selected)
         self.viewport.visibilityRequested.connect(self.set_selection_hidden)
 
-        self.scene_explorer.selectionChanged.connect(self.on_selection)
+        self.scene_explorer.selectionSetChanged.connect(self.on_selection_set)
         self.scene_explorer.sceneEdited.connect(self.on_scene_edited)
         self.scene_explorer.materialDropped.connect(self.assign_material)
         self.scene_explorer.deleteRequested.connect(self.delete_selected)
@@ -462,7 +486,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.command_panel.grid_check.toggled.connect(self._set_show_grid)
         self.command_panel.edged_check.toggled.connect(self._set_edged_faces)
-        self.command_panel.shading_combo.currentTextChanged.connect(self.set_shading)
+        self.command_panel.shading_combo.currentIndexChanged.connect(
+            lambda i: self.set_shading(str(self.command_panel.shading_combo.itemData(i)))
+        )
+        # The display widgets are views onto the settings store, so they refresh from it
+        # rather than from whoever last poked them (section 5.5).
+        from xraysim.core.settings import settings
+
+        self._unsubscribe_display = settings().subscribe(
+            "viewport.*", lambda _e: self._sync_display_controls()
+        )
+        self._unsubscribe_app = settings().subscribe(
+            "app.*", lambda _e: self._apply_app_settings()
+        )
+        self._sync_display_controls()
+        self._apply_app_settings()
         self.command_panel.snap_check.toggled.connect(
             lambda on: setattr(self.viewport, "snap_enabled", on)
         )
@@ -478,11 +516,31 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ selection
     def on_selection(self, node_id: str) -> None:
-        """Synchronise selection across viewport, explorer and Modify panel."""
-        self.viewport.selected_id = node_id or None
-        self.scene_explorer.select(node_id)
+        """Select exactly one node (or none), from anywhere in the UI."""
+        self.on_selection_set([node_id] if node_id else [])
+
+    def on_selection_set(self, node_ids: list[str]) -> None:
+        """Synchronise a whole selection across viewport, explorer and Modify panel.
+
+        The panels that edit *one* object -- Modify, Hierarchy, Radiographic Setup -- follow
+        the active node, which is the last one selected. Everything that can sensibly act
+        on many (transform, align, material, delete, hide) reads
+        :meth:`selected_nodes` instead.
+        """
+        if self._syncing_selection:
+            # The viewport re-announces what it was just told; without this the round
+            # trip runs the whole panel refresh twice for every click.
+            return
+        node_ids = [i for i in (node_ids or []) if self.scene.get(i) is not None]
+        self._syncing_selection = True
+        try:
+            self.viewport.set_selection(node_ids)
+            self.scene_explorer.select_many(node_ids)
+        finally:
+            self._syncing_selection = False
+        node_id = node_ids[-1] if node_ids else ""
         self.command_panel.set_node(node_id or None)
-        self.hierarchy_panel.set_node(node_id or None)
+        self.hierarchy_panel.set_selection(node_ids)
         self.radiographic_panel.set_node(node_id or None)
         node = self.scene.get(node_id) if node_id else None
         if isinstance(node, MeshNode):
@@ -498,14 +556,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_message.setText(f"Created {self.scene[node_id].name}")
 
     def selected_node(self) -> Node | None:
-        """The currently selected node, if any."""
+        """The active node -- the one the single-object panels are showing."""
         return self.scene.get(self.viewport.selected_id or "")
+
+    def selected_nodes(self) -> list[Node]:
+        """Every selected node, in selection order with the active one last."""
+        return self.viewport.selected_nodes()
+
+    def select_all(self) -> None:
+        """Ctrl+A: select every visible object."""
+        self.on_selection_set([n.node_id for n in self.scene if n.visible])
+
+    def invert_selection(self) -> None:
+        """Ctrl+Shift+A."""
+        self.on_selection_set(
+            [
+                n.node_id
+                for n in self.scene
+                if n.visible and not self.viewport.is_selected(n.node_id)
+            ]
+        )
 
     # ------------------------------------------------------------------ editing
     def on_transform_drag(self, node_id: str, transform: Any) -> None:
         """Commit a viewport gizmo drag as one undoable command (section 10.4)."""
         self.stack.execute(TransformCommand(node_id, transform))
         self.command_panel.set_node(node_id)
+        self.on_scene_edited()
+
+    def on_selection_drag(self, moved: list[tuple[str, Any, Any]]) -> None:
+        """Commit a gizmo drag that moved several nodes as *one* undo entry (rule 3).
+
+        Each node needs both halves of its state written -- a pivot-mode drag rewrites the
+        offset and leaves the transform alone -- so the group holds a
+        ``SetPivotOffsetCommand`` per node rather than a plain transform.
+        """
+        from xraysim.core.commands import SetPivotOffsetCommand
+
+        with self.stack.group(f"Transform {len(moved)} objects"):
+            for node_id, transform, offset in moved:
+                self.stack.execute(SetPivotOffsetCommand(node_id, transform, offset))
+        self.command_panel.set_node(self.viewport.selected_id)
         self.on_scene_edited()
 
     def _on_pivot_mode_changed(self, mode: PivotMode) -> None:
@@ -523,15 +614,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def show_align_dialog(self) -> None:
         """Alt+A: the Align Objects dialog, with live preview (spec v2 section 8.1)."""
-        node = self.selected_node()
-        if node is None:
+        nodes = self.selected_nodes()
+        if not nodes:
             QtWidgets.QMessageBox.information(
                 self, "Nothing to align", "Select the object to move first."
             )
             return
         if self.align_dialog is not None:
             self.align_dialog.close()
-        self.align_dialog = AlignDialog(self.scene, self.stack, [node.node_id], self)
+        self.align_dialog = AlignDialog(
+            self.scene, self.stack, [n.node_id for n in nodes], self
+        )
         self.align_dialog.applied.connect(self.on_scene_edited)
         self.align_dialog.finished.connect(lambda _r: self.on_scene_edited())
         self.align_dialog.show()
@@ -601,50 +694,102 @@ class MainWindow(QtWidgets.QMainWindow):
         self.schedule_preview()
 
     def assign_material(self, node_id: str, name: str) -> None:
-        """Assign a material to a mesh -- the target of both drag-and-drop paths."""
+        """Assign a material to a mesh -- the target of both drag-and-drop paths.
+
+        Dropping onto a mesh that is part of the current selection assigns to the whole
+        selection; dropping onto one outside it assigns to just that mesh. That is the
+        rule everywhere else in the application, and it is the one that makes "select the
+        six ribs, drag bone onto any of them" work.
+        """
         node = self.scene.get(node_id)
         if not isinstance(node, MeshNode):
             return
-        self.stack.execute(SetMaterialCommand(node_id, name))
-        self.status_message.setText(f"{node.name}: material {name}")
+        targets = [node]
+        if self.viewport.is_selected(node_id):
+            targets = [n for n in self.selected_nodes() if isinstance(n, MeshNode)] or targets
+        with self.stack.group(f"Assign {name}"):
+            for target in targets:
+                self.stack.execute(SetMaterialCommand(target.node_id, name))
+        self.status_message.setText(
+            f"{node.name}: material {name}"
+            if len(targets) == 1
+            else f"{len(targets)} objects: material {name}"
+        )
         self.on_scene_edited()
 
     def delete_selected(self) -> None:
-        """Del: remove the selected object."""
-        node = self.selected_node()
-        if node is None:
+        """Del: remove every selected object, as one undo entry."""
+        nodes = self.selected_nodes()
+        if not nodes:
             return
-        if isinstance(node, (SourceNode, DetectorNode)):
+        removable = [n for n in nodes if not isinstance(n, (SourceNode, DetectorNode))]
+        if not removable:
             QtWidgets.QMessageBox.information(
                 self, "Cannot delete",
                 "The source and detector define the projection geometry and cannot be "
                 "deleted. Edit them in the Modify panel instead.",
             )
             return
-        name = node.name
-        self.stack.execute(RemoveNodeCommand(node.node_id))
+        from xraysim.core.settings import settings
+
+        if settings().get("app.confirm_delete"):
+            what = (
+                removable[0].name if len(removable) == 1
+                else f"{len(removable)} objects"
+            )
+            if QtWidgets.QMessageBox.question(
+                self, "Delete", f"Delete {what}?",
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+            ) is not QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        # A mixed selection deletes what it can rather than refusing outright, but says
+        # what it skipped -- silently dropping part of a Delete is worse than either.
+        skipped = len(nodes) - len(removable)
+        with self.stack.group(f"Delete {len(removable)} objects"):
+            for node in removable:
+                self.stack.execute(RemoveNodeCommand(node.node_id))
         self.on_selection("")
         self.on_scene_edited()
-        self.status_message.setText(f"Deleted {name}")
+        message = (
+            f"Deleted {removable[0].name}"
+            if len(removable) == 1
+            else f"Deleted {len(removable)} objects"
+        )
+        if skipped:
+            message += "  (source/detector kept)"
+        self.status_message.setText(message)
 
     def clone_selected(self) -> None:
-        """Ctrl+D: duplicate the selected object in place.
+        """Ctrl+D: duplicate every selected object in place.
 
         The copy is shallow on purpose: vertex and face arrays are never mutated, so
         cloning a 60k-triangle mesh shares its geometry instead of duplicating it.
         """
-        node = self.selected_node()
-        if node is None or isinstance(node, (SourceNode, DetectorNode)):
+        originals = [
+            n for n in self.selected_nodes()
+            if not isinstance(n, (SourceNode, DetectorNode))
+        ]
+        if not originals:
             return
-        clone = copy.copy(node)
-        clone.node_id = new_node_id("node")
-        clone.transform = node.transform.copy()
-        clone.metadata = dict(node.metadata)
-        clone.name = _unique_name(self.scene, node.name)
-        self.stack.execute(AddNodeCommand(clone))
+        clones: list[str] = []
+        with self.stack.group(f"Clone {len(originals)} objects"):
+            for node in originals:
+                clone = copy.copy(node)
+                clone.node_id = new_node_id("node")
+                clone.transform = node.transform.copy()
+                clone.pivot_offset = node.pivot_offset.copy()
+                clone.metadata = dict(node.metadata)
+                clone.name = _unique_name(self.scene, node.name)
+                self.stack.execute(AddNodeCommand(clone))
+                clones.append(clone.node_id)
         self.on_scene_edited()
-        self.on_selection(clone.node_id)
-        self.status_message.setText(f"Cloned {node.name} -> {clone.name}")
+        self.on_selection_set(clones)
+        self.status_message.setText(
+            f"Cloned {originals[0].name} -> {self.scene[clones[0]].name}"
+            if len(clones) == 1
+            else f"Cloned {len(clones)} objects"
+        )
 
     def rename_selected(self) -> None:
         """F2: rename the selected object."""
@@ -667,14 +812,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scene_explorer.show_all()
             self.status_message.setText("All objects shown")
             return
-        node = self.selected_node()
-        if node is None:
+        nodes = self.selected_nodes()
+        if not nodes:
             return
         from xraysim.core.commands import SetVisibilityCommand
 
-        self.stack.execute(SetVisibilityCommand(node.node_id, False))
+        with self.stack.group(f"Hide {len(nodes)} objects"):
+            for node in nodes:
+                if node.visible:
+                    self.stack.execute(SetVisibilityCommand(node.node_id, False))
         self.on_scene_edited()
-        self.status_message.setText(f"Hid {node.name}")
+        self.status_message.setText(
+            f"Hid {nodes[0].name}" if len(nodes) == 1 else f"Hid {len(nodes)} objects"
+        )
 
     def create_primitive(self, key: str) -> None:
         """Add a primitive with its default dimensions, from a menu."""
@@ -686,9 +836,14 @@ class MainWindow(QtWidgets.QMainWindow):
         """The viewport right-click menu -- this application's answer to the quad menu."""
         menu = QtWidgets.QMenu(self)
         node = self.selected_node()
+        count = len(self.viewport.selected_ids)
 
         if node is not None:
-            header = menu.addAction(f"{node.name}   [{node.kind.value}]")
+            header = menu.addAction(
+                f"{node.name}   [{node.kind.value}]"
+                if count == 1
+                else f"{count} objects selected   (active: {node.name})"
+            )
             header.setEnabled(False)
             menu.addSeparator()
 
@@ -750,11 +905,11 @@ class MainWindow(QtWidgets.QMainWindow):
         extents.triggered.connect(lambda: self.viewport.zoom_extents(all_objects=True))
 
         shading = menu.addMenu("Shading")
-        for shade in ShadingMode:
-            shade_action = shading.addAction(shade.value)
+        for key, label in SHADING_MODES:
+            shade_action = shading.addAction(label)
             shade_action.setCheckable(True)
-            shade_action.setChecked(self.viewport.shading is shade)
-            shade_action.triggered.connect(lambda _=False, v=shade.value: self.set_shading(v))
+            shade_action.setChecked(self.viewport.shading_mode == key)
+            shade_action.triggered.connect(lambda _=False, v=key: self.set_shading(v))
 
         menu.addSeparator()
         show_all = menu.addAction("Show All")
@@ -794,27 +949,92 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.update()
 
     def set_shading(self, name: str) -> None:
-        """Switch viewport shading, including ActiveShade."""
-        for mode in ShadingMode:
-            if mode.value == name:
-                self.viewport.shading = mode
-                break
-        if self.shading_combo.currentText() != name:
-            self.shading_combo.setCurrentText(name)
-        if self.command_panel.shading_combo.currentText() != name:
-            self.command_panel.shading_combo.setCurrentText(name)
+        """Switch viewport shading, including ActiveShade.
+
+        Accepts either a ``viewport.shading.mode`` key or one of the display labels, so a
+        combo box, a menu action and a script can all call it. The setting is the only
+        state written; the combos are refreshed from it by :meth:`_sync_display_controls`,
+        which the settings subscription drives.
+        """
+        mode = next(
+            (key for key, label in SHADING_MODES if name in (key, label)), None
+        )
+        if mode is None:
+            return
+        self.viewport.shading_mode = mode
         if self.viewport.shading is ShadingMode.XRAY:
             self.renderer.request_interactive()
         self.viewport.update()
 
     def toggle_activeshade(self) -> None:
         """F10."""
-        target = (
-            ShadingMode.SHADED.value
-            if self.viewport.shading is ShadingMode.XRAY
-            else ShadingMode.XRAY.value
+        self.set_shading(
+            "shaded" if self.viewport.shading is ShadingMode.XRAY else "xray_activeshade"
         )
-        self.set_shading(target)
+
+    def _xray_image_missing(self) -> bool:
+        """True when ActiveShade has nothing to show yet."""
+        return getattr(self.viewport, "_xray_image", None) is None
+
+    def _apply_app_settings(self) -> None:
+        """Push ``app.*`` onto the objects that own the behaviour it describes."""
+        import logging
+
+        from xraysim.core.settings import settings
+
+        store = settings()
+        self.stack.max_depth = int(store.get("app.undo_depth"))
+        logging.getLogger("xraysim").setLevel(str(store.get("app.log_level")))
+
+        minutes = int(store.get("app.autosave_minutes"))
+        if minutes > 0:
+            self._autosave_timer.start(minutes * 60_000)
+        else:
+            self._autosave_timer.stop()
+
+    def _autosave(self) -> None:
+        """Write a recovery copy beside the config, never over the user's own file.
+
+        Overwriting the scene the user opened would turn an interval they set for safety
+        into the thing that loses their work.
+        """
+        from xraysim.core.settings.storage import config_dir
+
+        try:
+            self._capture_scene_settings()
+            target = config_dir() / "autosave.json"
+            save_scene(self.scene, str(target))
+            self.status_message.setText(f"Autosaved to {target}")
+        except Exception as exc:  # pragma: no cover - disk dependent
+            logger.warning("autosave failed: %s", exc)
+
+    def _sync_display_controls(self) -> None:
+        """Refresh the display widgets from the settings store.
+
+        One direction only: widgets write settings, settings drive widgets. Any other
+        arrangement means a value changed in Preferences and a value changed on the
+        toolbar can disagree, which is precisely the bug this replaced.
+        """
+        mode = self.viewport.shading_mode
+        # Entering ActiveShade from Preferences has to kick a render, exactly as entering
+        # it from the toolbar does, or the viewport goes blank and stays blank.
+        if self.viewport.shading is ShadingMode.XRAY and self._xray_image_missing():
+            self.renderer.request_interactive()
+        for combo in (self.shading_combo, self.command_panel.shading_combo):
+            index = combo.findData(mode)
+            if index >= 0 and combo.currentIndex() != index:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(index)
+                combo.blockSignals(False)
+        for check, value in (
+            (self.command_panel.grid_check, self.viewport.show_grid),
+            (self.command_panel.edged_check, self.viewport.edged_faces),
+            (self.render_view.invert_check, self.viewport.xray_invert),
+        ):
+            if check.isChecked() != value:
+                check.blockSignals(True)
+                check.setChecked(value)
+                check.blockSignals(False)
 
     def _set_show_grid(self, on: bool) -> None:
         self.viewport.show_grid = on
@@ -870,6 +1090,30 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     # ------------------------------------------------------------------ files
+    # ------------------------------------------------------------------ session paths
+    def _remembered_dir(self, key: str) -> str:
+        """The directory a file dialog of this kind should open in (section 5.1).
+
+        Session state, not a preference: it is machine-specific, it changes constantly,
+        and it must never travel in a scene file or a shared config.
+        """
+        from xraysim.core.settings import settings
+
+        return str(settings().get(f"session.{key}") or "")
+
+    def _remember_dir(self, key: str, path: str) -> None:
+        """Record the directory a file was chosen from, and add it to the recent list."""
+        from xraysim.core.settings import settings
+
+        if not path:
+            return
+        store = settings()
+        store.set(f"session.{key}", str(Path(path).parent))
+        if key == "last_scene_dir":
+            limit = int(store.get("app.recent_files"))
+            recent = [p for p in list(store.get("session.recent") or []) if p != path]
+            store.set("session.recent", ([path, *recent])[: max(limit, 0)])
+
     def new_scene(self) -> None:
         """Reset to a default scene."""
         self._swap_scene(_default_scene())
@@ -877,10 +1121,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def open_scene(self) -> None:
         """Load a scene from JSON."""
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Open scene", "", "xraysim scene (*.json)"
+            self, "Open scene", self._remembered_dir("last_scene_dir"),
+            "xraysim scene (*.json)",
         )
         if not path:
             return
+        self._remember_dir("last_scene_dir", path)
         try:
             self._swap_scene(load_scene(path))
         except Exception as exc:
@@ -889,10 +1135,13 @@ class MainWindow(QtWidgets.QMainWindow):
     def save_scene_as(self) -> None:
         """Save the scene to JSON."""
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save scene", "scene.json", "xraysim scene (*.json)"
+            self, "Save scene",
+            str(Path(self._remembered_dir("last_scene_dir")) / "scene.json"),
+            "xraysim scene (*.json)",
         )
         if not path:
             return
+        self._remember_dir("last_scene_dir", path)
         self._capture_scene_settings()
         save_scene(self.scene, path)
         self.status_message.setText(f"Saved {Path(path).name}")
@@ -927,8 +1176,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def import_mesh(self) -> None:
         """Import one or more meshes."""
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Import mesh", "", "Meshes (*.obj *.stl *.ply *.off)"
+            self, "Import mesh", self._remembered_dir("last_mesh_dir"),
+            "Meshes (*.obj *.stl *.ply *.off)",
         )
+        if paths:
+            self._remember_dir("last_mesh_dir", paths[0])
         for path in paths:
             try:
                 from xraysim.geometry.mesh_io import MeshImportOptions, load_mesh_file
@@ -965,11 +1217,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if box.clickedButton() is nifti:
             path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                self, "Import NIfTI", "", "NIfTI (*.nii *.nii.gz);;All files (*)"
+                self, "Import NIfTI", self._remembered_dir("last_volume_dir"),
+                "NIfTI (*.nii *.nii.gz);;All files (*)",
             )
+            self._remember_dir("last_volume_dir", path)
             return path
         if box.clickedButton() is dicom:
-            return QtWidgets.QFileDialog.getExistingDirectory(self, "Import DICOM series")
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self, "Import DICOM series", self._remembered_dir("last_volume_dir")
+            )
+            self._remember_dir("last_volume_dir", chosen)
+            return chosen
         return ""
 
     def import_volume(self) -> None:
@@ -1003,10 +1261,13 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, "Nothing to export", "Render first (F9).")
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Export image", "render.tiff", "TIFF (*.tiff);;PNG (*.png);;NumPy (*.npy)"
+            self, "Export image",
+            str(Path(self._remembered_dir("last_export_dir")) / "render.tiff"),
+            "TIFF (*.tiff);;PNG (*.png);;NumPy (*.npy)",
         )
         if not path:
             return
+        self._remember_dir("last_export_dir", path)
         out = self.render_view._result.save(path, sidecar=True)
         self.status_message.setText(f"Wrote {out.name} + sidecar JSON")
 
@@ -1031,10 +1292,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _preview_settings(self) -> RenderSettings:
         """Settings for the interactive ActiveShade rung."""
+        from xraysim.core.settings import settings
+
         return RenderSettings(
             aovs=("intensity", "object_id"),
             subsamples=1,
-            resolution_scale=PREVIEW_SCALE,
+            resolution_scale=float(settings().get("viewport.performance.xray_preview_scale")),
             apply_noise=False,
             apply_postproc=False,
             apply_mtf=False,
@@ -1109,11 +1372,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"SID {sid:.0f} mm | SOD {sod:.0f} mm | mag {mag:.3f}"
             )
         node = self.selected_node()
+        count = len(self.viewport.selected_ids)
         if node is not None:
             position = node.transform.translation
+            extra = f" +{count - 1}" if count > 1 else ""
             self.status_mode.setText(
                 f"{self.viewport.gizmo_mode} [{self.viewport.gizmo_space}] | "
-                f"{node.name} ({position[0]:.1f}, {position[1]:.1f}, {position[2]:.1f}) mm"
+                f"{node.name}{extra} "
+                f"({position[0]:.1f}, {position[1]:.1f}, {position[2]:.1f}) mm"
             )
         else:
             target = self.viewport.camera.target

@@ -532,7 +532,7 @@ class NumericField(QtWidgets.QWidget):
             self._cancel_text()
             return
         try:
-            parsed = evaluate_in_unit(text, unit=self._unit, x=self._value)
+            parsed = self._parse(text)
         except ExpressionError as exc:
             self._set_error(True, str(exc))
             return
@@ -603,11 +603,32 @@ class NumericField(QtWidgets.QWidget):
         if clipboard is None:
             return
         try:
-            parsed = evaluate_in_unit(clipboard.text(), unit=self._unit, x=self._value)
+            parsed = self._parse(clipboard.text())
         except ExpressionError as exc:
             self._set_error(True, str(exc))
             return
         self._commit_value(parsed)
+
+    def _parse(self, text: str) -> float:
+        """Text to a number, honouring ``app.expression_input``.
+
+        With expressions off the field still accepts a unit suffix -- '5cm' is a value,
+        not a formula -- but '1800/2' is rejected rather than evaluated. Turning the
+        setting off is a request for a plain numeric field, not for a differently
+        surprising one.
+        """
+        from xraysim.core.settings import settings
+
+        if settings().get("app.expression_input"):
+            return float(evaluate_in_unit(text, unit=self._unit, x=self._value))
+        from xraysim.core.units import convert_unit, split_unit_suffix
+
+        number, suffix = split_unit_suffix(text.strip())
+        try:
+            value = float(number)
+        except ValueError as exc:
+            raise ExpressionError(f"not a number: {text!r}") from exc
+        return convert_unit(value, suffix, self._unit) if suffix else value
 
     def _set_as_default(self) -> None:
         """Write the current value into the user's preferences (section 4.3)."""

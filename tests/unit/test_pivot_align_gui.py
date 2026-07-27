@@ -17,7 +17,7 @@ from PySide6 import QtWidgets
 
 from xraysim.core.align import AlignSpec, Anchor
 from xraysim.core.pivot import PivotMode, pivot_world, set_pivot_world
-from xraysim.core.transform import Transform
+from xraysim.core.transform import Transform, quat_from_euler_xyz
 from xraysim.gui.dialogs.align import AlignDialog
 from xraysim.gui.main_window import MainWindow
 
@@ -76,20 +76,30 @@ class TestPivotModes:
         frame = window.viewport.gizmo_frame(node)
         np.testing.assert_allclose(frame.translation, [80.0, 0.0, 0.0], atol=1e-9)
 
-    def test_scale_still_uses_the_object_frame(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
-        """Section 7.2: scaling about a rotated pivot would shear, so it does not."""
+    def test_scale_uses_the_pivot_position_and_the_object_axes(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        """Section 7.2, both halves.
+
+        The scale gizmo sits on the pivot, because that is the point the scaling holds
+        fixed. Its axes stay the object's, because scaling along a rotated pivot's axes is
+        the ``S . R`` ordering that produces shear.
+        """
         window.create_primitive("box")
         qapp.processEvents()
         node = window.selected_node()
         assert node is not None
+        node.transform.rotation = quat_from_euler_xyz(0.4, -0.9, 1.2)
         node.pivot_offset = set_pivot_world(
-            node, Transform(translation=np.array([80.0, 0.0, 0.0]))
+            node,
+            Transform(
+                translation=np.array([80.0, 0.0, 0.0]),
+                rotation=quat_from_euler_xyz(1.1, 0.2, -0.6),
+            ),
         )
         window.viewport.gizmo_mode = "scale"
         frame = window.viewport.gizmo_frame(node)
-        np.testing.assert_allclose(
-            frame.translation, node.transform.translation, atol=1e-9
-        )
+
+        np.testing.assert_allclose(frame.translation, [80.0, 0.0, 0.0], atol=1e-9)
+        np.testing.assert_allclose(frame.rotation, node.transform.rotation, atol=1e-12)
 
 
 class TestPivotOperations:

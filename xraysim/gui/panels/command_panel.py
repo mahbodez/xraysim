@@ -27,6 +27,7 @@ from xraysim.core.events import ChangeKind
 from xraysim.core.nodes import MeshNode
 from xraysim.core.transform import quat_from_euler_xyz, quat_to_euler_xyz_near
 from xraysim.geometry.primitives import PRIMITIVES
+from xraysim.gui.viewport.gl_viewport import SHADING_MODES
 from xraysim.gui.widgets.numeric import AngleField, IntSpin, NumericField, bind_undo
 from xraysim.materials.presets import preset_names
 
@@ -469,7 +470,8 @@ class CommandPanel(QtWidgets.QTabWidget):
         self.grid_check.setChecked(True)
         self.edged_check = QtWidgets.QCheckBox("Edged faces (F4)")
         self.shading_combo = QtWidgets.QComboBox()
-        self.shading_combo.addItems(["Shaded", "Wireframe", "X-ray (ActiveShade)"])
+        for key, label in SHADING_MODES:
+            self.shading_combo.addItem(label, key)
         rollout.body.addRow("Shading", self.shading_combo)
         rollout.body.addRow(self.grid_check)
         rollout.body.addRow(self.edged_check)

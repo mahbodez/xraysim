@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +20,37 @@ from xraysim.spectra.tube import Spectrum
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATION_DIR = Path(__file__).resolve().parent / "validation"
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Give every test a fresh settings store.
+
+    The store is a process-wide singleton, and since the viewport became a *writer* of it
+    -- shading mode, grid visibility, projection -- a test that changes one of those would
+    otherwise leak into every test that runs after it. That is not hypothetical: it showed
+    up as a construction-order crash in an unrelated module, reproducible only in a full
+    run and never in isolation, which is the worst kind of failure to be handed.
+
+    ``XRAYSIM_CONFIG_DIR`` is redirected too, so nothing here can read or write the
+    developer's own preferences file.
+    """
+    import os
+
+    from xraysim.core.settings import reset_settings
+
+    directory = tmp_path_factory.mktemp("xraysim-config")
+    previous = os.environ.get("XRAYSIM_CONFIG_DIR")
+    os.environ["XRAYSIM_CONFIG_DIR"] = str(directory)
+    reset_settings()
+    try:
+        yield
+    finally:
+        reset_settings()
+        if previous is None:
+            os.environ.pop("XRAYSIM_CONFIG_DIR", None)
+        else:
+            os.environ["XRAYSIM_CONFIG_DIR"] = previous
 
 
 @pytest.fixture(scope="session")

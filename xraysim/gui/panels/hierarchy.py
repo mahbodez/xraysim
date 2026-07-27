@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 
-from xraysim.core.commands import SetPivotCommand
-from xraysim.core.pivot import PivotMode, pivot_world
+from xraysim.core.commands import ResetTransformCommand, SetPivotCommand
+from xraysim.core.nodes import MeshNode
+from xraysim.core.pivot import PivotMode, pivot_world, reset_xform
 from xraysim.core.pivot_ops import PIVOT_OPERATIONS, apply_operation
 from xraysim.core.transform import (
     Transform,
@@ -52,6 +53,11 @@ class HierarchyPanel(QtWidgets.QWidget):
         self.scene = scene
         self.stack = stack
         self.node_id: str | None = None
+        self.node_ids: list[str] = []
+        """The whole selection. Numeric entry edits the active node; the quick operations
+        apply to every member, which is what makes "put all six pivots on the isocenter"
+        a single click rather than six."""
+
         self._updating = False
 
         from xraysim.gui.panels.command_panel import Rollout, _scroll_page
@@ -130,6 +136,27 @@ class HierarchyPanel(QtWidgets.QWidget):
             radiographic.body.addRow(button)
         layout.addWidget(radiographic)
 
+        # --- reset xform ---
+        reset = Rollout("Reset XForm")
+        reset_note = QtWidgets.QLabel(
+            "Bakes rotation and scale into the mesh and makes the pivot the object's "
+            "frame. Nothing moves. Use it after importing a phantom at an arbitrary "
+            "patient orientation, or one rescaled from inches: until it is baked, that "
+            "rotation and scale ride along through every later operation, loosening "
+            "bounding boxes and making \"10 mm along X\" mean different things for "
+            "different objects."
+        )
+        set_label_role(reset_note, "muted")
+        reset_note.setWordWrap(True)
+        reset.body.addRow(reset_note)
+        self.reset_button = QtWidgets.QPushButton("Reset XForm")
+        self.reset_button.setToolTip(
+            "Mesh objects only: a voxel grid cannot have a rotation baked into it."
+        )
+        self.reset_button.clicked.connect(self.reset_xform)
+        reset.body.addRow(self.reset_button)
+        layout.addWidget(reset)
+
         layout.addStretch(1)
         page = _scroll_page(inner)
         outer = QtWidgets.QVBoxLayout(self)
@@ -139,7 +166,13 @@ class HierarchyPanel(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ binding
     def set_node(self, node_id: str | None) -> None:
-        """Bind to a node."""
+        """Bind to a single node."""
+        self.set_selection([node_id] if node_id else [])
+
+    def set_selection(self, node_ids: list[str] | tuple[str, ...]) -> None:
+        """Bind to a whole selection; the numeric fields follow the active node."""
+        self.node_ids = [i for i in node_ids if self.scene.get(i) is not None]
+        node_id = self.node_ids[-1] if self.node_ids else None
         self.node_id = node_id
         node = self.scene.get(node_id) if node_id else None
         self._updating = True
@@ -151,7 +184,10 @@ class HierarchyPanel(QtWidgets.QWidget):
                 return
             self.position.setEnabled(True)
             self.rotation.setEnabled(True)
-            self.name_label.setText(f"{node.name}  [{node.kind.value}]")
+            extra = (
+                f"   +{len(self.node_ids) - 1} more" if len(self.node_ids) > 1 else ""
+            )
+            self.name_label.setText(f"{node.name}  [{node.kind.value}]{extra}")
             frame = pivot_world(node)
             self.position.setValues([float(v) for v in frame.translation])
             current = tuple(np.radians(v) for v in self.rotation.values())
@@ -161,8 +197,8 @@ class HierarchyPanel(QtWidgets.QWidget):
             self._updating = False
 
     def refresh(self) -> None:
-        """Re-read the bound node."""
-        self.set_node(self.node_id)
+        """Re-read the bound nodes."""
+        self.set_selection(self.node_ids)
 
     # ------------------------------------------------------------------ actions
     def _toggle_mode(self, mode: PivotMode) -> None:
@@ -178,22 +214,62 @@ class HierarchyPanel(QtWidgets.QWidget):
             button.setChecked(other is mode)
 
     def run_operation(self, key: str) -> None:
-        """Apply a named quick operation as one undoable command."""
-        if not self.node_id:
-            return
-        node = self.scene.get(self.node_id)
-        if node is None:
+        """Apply a named quick operation to the selection, as one undoable command.
+
+        The whole selection is passed to every call, not just the node being solved for:
+        "pivot to selection centre" is meaningless otherwise, and the domain operations
+        read the scene rather than the node anyway.
+        """
+        nodes = [n for n in (self.scene.get(i) for i in self.node_ids) if n is not None]
+        if not nodes:
             return
         try:
-            target = apply_operation(key, node, self.scene, selection=[node])
+            targets = [
+                (n.node_id, apply_operation(key, n, self.scene, selection=nodes))
+                for n in nodes
+            ]
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Pivot operation failed", str(exc))
             return
-        self.stack.execute(
-            SetPivotCommand(self.node_id, target, label_text=PIVOT_OPERATIONS[key])
-        )
+        label = PIVOT_OPERATIONS[key]
+        with self.stack.group(label):
+            for node_id, target in targets:
+                self.stack.execute(SetPivotCommand(node_id, target, label_text=label))
         self.refresh()
         self.sceneEdited.emit()
+
+    def reset_xform(self) -> None:
+        """Reset XForm over the selection, as one undoable command (section 7.8).
+
+        Mesh nodes only. A volume's rotation cannot be baked into a voxel grid without
+        resampling it, which would change the data the physics reads -- so the operation
+        declines rather than doing something that looks similar and is not.
+        """
+        nodes = [n for n in (self.scene.get(i) for i in self.node_ids) if n is not None]
+        meshes = [n for n in nodes if isinstance(n, MeshNode)]
+        if not meshes:
+            QtWidgets.QMessageBox.information(
+                self, "Reset XForm",
+                "Reset XForm applies to mesh objects. A volume's rotation cannot be "
+                "baked into its voxel grid without resampling the data.",
+            )
+            return
+
+        with self.stack.group("Reset XForm"):
+            for node in meshes:
+                transform, offset, vertices, faces = reset_xform(node)
+                self.stack.execute(
+                    ResetTransformCommand(node.node_id, transform, offset, vertices, faces)
+                )
+        skipped = len(nodes) - len(meshes)
+        self.refresh()
+        self.sceneEdited.emit()
+        if skipped:
+            QtWidgets.QMessageBox.information(
+                self, "Reset XForm",
+                f"Reset {len(meshes)} mesh object(s). {skipped} non-mesh object(s) were "
+                "left alone.",
+            )
 
     def _apply_numeric(self) -> None:
         """Numeric pivot entry."""

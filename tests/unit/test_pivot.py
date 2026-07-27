@@ -16,10 +16,11 @@ import pytest
 import trimesh
 
 from tests.conftest import make_mesh_node
-from xraysim.core.commands import CommandStack, SetPivotCommand
+from xraysim.core.commands import CommandStack, ResetTransformCommand, SetPivotCommand
 from xraysim.core.nodes import MeshNode, VolumeNode
 from xraysim.core.pivot import (
     PivotMode,
+    apply_world_delta,
     compose_rigid,
     invert_rigid,
     mesh_volume_centroid,
@@ -27,9 +28,14 @@ from xraysim.core.pivot import (
     offset_about_pivot,
     pivot_world,
     principal_axes,
+    reset_xform,
     rigid_part,
+    scale_about_pivot,
+    scale_frame,
+    selection_frame,
     set_pivot_world,
     transform_about_pivot,
+    world_delta,
 )
 from xraysim.core.pivot_ops import (
     PIVOT_OPERATIONS,
@@ -534,3 +540,288 @@ def _project_centroid(node, source_position, detector):  # type: ignore[no-untyp
     basis = quat_to_matrix(detector.transform.rotation)
     local = basis.T @ (hit - origin)
     return local[:2]
+
+
+class TestWorldDelta:
+    """Section 7.7: one rigid motion of world space drives any number of objects.
+
+    The point of these tests is *equivalence*. The multi-object path must not be a second
+    implementation of the transform algebra that happens to agree with the first on the
+    cases someone thought to try; it has to reduce to the single-object functions exactly.
+    """
+
+    def test_it_reduces_to_transform_about_pivot(self) -> None:
+        rng = np.random.default_rng(7)
+        for _ in range(200):
+            node = make_node(rng)
+            node.transform.scale = rng.uniform(0.5, 2.0, size=3)
+
+            start = pivot_world(node)
+            delta_in_frame = random_rigid(rng, span=30.0)
+            end = compose_rigid(start, delta_in_frame)
+
+            expected = transform_about_pivot(node, delta_in_frame)
+            actual, offset = apply_world_delta(node, world_delta(start, end))
+
+            np.testing.assert_allclose(actual.matrix(), expected.matrix(), atol=1e-9)
+            np.testing.assert_allclose(
+                offset.matrix(), node.pivot_offset.matrix(), atol=1e-12
+            )
+
+    def test_it_reduces_to_move_pivot(self) -> None:
+        rng = np.random.default_rng(8)
+        for _ in range(200):
+            node = make_node(rng)
+
+            start = pivot_world(node)
+            delta_in_frame = random_rigid(rng, span=30.0)
+            end = compose_rigid(start, delta_in_frame)
+
+            expected = move_pivot(node, delta_in_frame)
+            transform, offset = apply_world_delta(
+                node, world_delta(start, end), PivotMode.AFFECT_PIVOT
+            )
+
+            np.testing.assert_allclose(offset.matrix(), expected.matrix(), atol=1e-9)
+            # The geometry did not move -- the whole invariant of section 7.1.
+            np.testing.assert_allclose(
+                transform.matrix(), node.transform.matrix(), atol=1e-12
+            )
+
+    def test_affect_object_moves_geometry_and_leaves_the_pivot(self) -> None:
+        """The pivot-frame form was ambiguous here; the world form is not.
+
+        An "Affect Object Only" drag is solved in the *geometry* frame, which stops being
+        the pivot frame the moment a pivot is rotated. Stating the motion in world space
+        removes the question rather than answering it differently in two places.
+        """
+        rng = np.random.default_rng(9)
+        probe = make_node()
+        for _ in range(200):
+            node = make_node(rng)
+            pivot_before = pivot_world(node)
+
+            start = rigid_part(node.transform)
+            end = compose_rigid(start, random_rigid(rng, span=30.0))
+            transform, offset = apply_world_delta(
+                node, world_delta(start, end), PivotMode.AFFECT_OBJECT
+            )
+
+            # The geometry frame is exactly where the gizmo left it ...
+            np.testing.assert_allclose(
+                rigid_part(transform).matrix(), end.matrix(), atol=1e-9
+            )
+            # ... and the pivot has not budged.
+            probe.transform, probe.pivot_offset = transform, offset
+            np.testing.assert_allclose(
+                pivot_world(probe).matrix(), pivot_before.matrix(), atol=1e-9
+            )
+
+    def test_a_shared_delta_preserves_the_arrangement(self) -> None:
+        """Two objects moved by one delta keep the distance between them."""
+        rng = np.random.default_rng(10)
+        a, b = make_node(), make_node()
+        a.transform = Transform(translation=np.array([100.0, 0.0, 0.0]))
+        b.transform = Transform(translation=np.array([-40.0, 60.0, 20.0]))
+        before = float(np.linalg.norm(b.transform.translation - a.transform.translation))
+
+        frame = selection_frame([a, b])
+        delta = world_delta(frame, compose_rigid(frame, random_rigid(rng, span=80.0)))
+        moved = [apply_world_delta(n, delta)[0] for n in (a, b)]
+
+        after = float(np.linalg.norm(moved[1].translation - moved[0].translation))
+        assert after == pytest.approx(before, abs=1e-9)
+
+    def test_the_selection_centre_is_invariant_under_its_own_rotation(self) -> None:
+        """Which is why one gizmo can track a whole selection without chasing it."""
+        rng = np.random.default_rng(11)
+        nodes = [make_node(rng) for _ in range(5)]
+
+        frame = selection_frame(nodes)
+        rotation = Transform(
+            rotation=quat_from_axis_angle(np.array([0.3, 1.0, -0.2]), 0.7)
+        )
+        delta = world_delta(frame, compose_rigid(frame, rotation))
+
+        moved = []
+        for node in nodes:
+            clone = make_node()
+            clone.transform, clone.pivot_offset = apply_world_delta(node, delta)
+            moved.append(clone)
+
+        np.testing.assert_allclose(
+            selection_frame(moved).translation, frame.translation, atol=1e-9
+        )
+
+    def test_scale_survives_a_world_delta(self) -> None:
+        """A rotated, non-uniformly scaled object must not acquire shear (section 7.2)."""
+        rng = np.random.default_rng(12)
+        node = make_node(rng)
+        node.transform.scale = np.array([1.0, 2.5, 0.4])
+
+        frame = pivot_world(node)
+        delta = world_delta(frame, compose_rigid(frame, random_rigid(rng, span=30.0)))
+        transform, _offset = apply_world_delta(node, delta)
+
+        np.testing.assert_allclose(transform.scale, node.transform.scale, atol=1e-12)
+        linear = transform.matrix()[:3, :3]
+        gram = linear.T @ linear
+        np.testing.assert_allclose(gram, np.diag(np.diag(gram)), atol=1e-9)
+
+    def test_the_selection_frame_sits_at_the_mean_of_the_pivots(self) -> None:
+        nodes = []
+        for x in (0.0, 30.0, 90.0):
+            node = make_node()
+            node.transform = Transform(translation=np.array([x, 0.0, 0.0]))
+            nodes.append(node)
+        np.testing.assert_allclose(
+            selection_frame(nodes).translation, [40.0, 0.0, 0.0], atol=1e-9
+        )
+
+    def test_an_empty_selection_frame_is_the_identity(self) -> None:
+        np.testing.assert_allclose(selection_frame([]).matrix(), np.eye(4), atol=1e-12)
+
+
+class TestScaleAboutPivot:
+    """Scaling holds the pivot *point* fixed, in the object's own axes (section 7.2)."""
+
+    def test_the_pivot_point_does_not_move(self) -> None:
+        rng = np.random.default_rng(31)
+        probe = make_node()
+        for _ in range(200):
+            node = make_node(rng)
+            node.transform.scale = rng.uniform(0.3, 3.0, size=3)
+            before = pivot_world(node)
+
+            ratio = rng.uniform(0.25, 4.0, size=3)
+            probe.transform, probe.pivot_offset = scale_about_pivot(node, ratio)
+
+            np.testing.assert_allclose(
+                pivot_world(probe).matrix(), before.matrix(), atol=1e-9
+            )
+
+    def test_the_scale_ratio_is_applied(self) -> None:
+        node = make_node(np.random.default_rng(32))
+        node.transform.scale = np.array([2.0, 1.0, 0.5])
+        transform, _offset = scale_about_pivot(node, np.array([3.0, 3.0, 3.0]))
+        np.testing.assert_allclose(transform.scale, [6.0, 3.0, 1.5], atol=1e-12)
+
+    def test_with_the_pivot_at_the_origin_nothing_but_scale_changes(self) -> None:
+        """The default case, and every scene written before pivots existed."""
+        node = make_node(np.random.default_rng(33))
+        node.pivot_offset = Transform()
+        transform, offset = scale_about_pivot(node, np.array([2.0, 2.0, 2.0]))
+        np.testing.assert_allclose(
+            transform.translation, node.transform.translation, atol=1e-12
+        )
+        np.testing.assert_allclose(offset.matrix(), np.eye(4), atol=1e-9)
+
+    def test_a_vertex_on_the_pivot_stays_put(self) -> None:
+        """The observable version of the invariant, in world space."""
+        node = MeshNode(name="n")
+        node.vertices = np.array([[10.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+        node.faces = np.zeros((0, 3), dtype=np.int32)
+        node.pivot_offset = set_pivot_world(
+            node, Transform(translation=np.array([10.0, 0.0, 0.0]))
+        )
+        node.transform, node.pivot_offset = scale_about_pivot(
+            node, np.array([4.0, 4.0, 4.0])
+        )
+        vertices = world_vertices(node)
+        # The vertex sitting on the pivot has not moved ...
+        np.testing.assert_allclose(vertices[0], [10.0, 0.0, 0.0], atol=1e-9)
+        # ... and the other one is four times as far from it as before.
+        np.testing.assert_allclose(vertices[1], [-30.0, 0.0, 0.0], atol=1e-9)
+
+    def test_it_never_produces_shear(self) -> None:
+        rng = np.random.default_rng(34)
+        for _ in range(200):
+            node = make_node(rng)
+            node.transform.scale = rng.uniform(0.3, 3.0, size=3)
+            transform, _offset = scale_about_pivot(node, rng.uniform(0.25, 4.0, size=3))
+            linear = transform.matrix()[:3, :3]
+            gram = linear.T @ linear
+            np.testing.assert_allclose(gram, np.diag(np.diag(gram)), atol=1e-9)
+
+    def test_the_scale_gizmo_frame_is_the_pivot_position_in_object_axes(self) -> None:
+        node = make_node(np.random.default_rng(35))
+        frame = scale_frame(node)
+        np.testing.assert_allclose(
+            frame.translation, pivot_world(node).translation, atol=1e-12
+        )
+        np.testing.assert_allclose(frame.rotation, node.transform.rotation, atol=1e-12)
+
+
+class TestResetXform:
+    """Section 7.8: bake rotation and scale, keep the pivot, move nothing."""
+
+    def test_nothing_moves_in_world_space(self) -> None:
+        rng = np.random.default_rng(41)
+        for _ in range(50):
+            node = make_node(rng)
+            node.transform.scale = rng.uniform(0.3, 3.0, size=3)
+            before = world_vertices(node)
+
+            transform, offset, vertices, faces = reset_xform(node)
+            node.transform, node.pivot_offset = transform, offset
+            node.vertices, node.faces = vertices, faces
+
+            np.testing.assert_allclose(world_vertices(node), before, atol=1e-3)
+
+    def test_rotation_and_scale_are_gone(self) -> None:
+        node = make_node(np.random.default_rng(42))
+        node.transform.scale = np.array([2.0, 0.5, 3.0])
+        transform, offset, _vertices, _faces = reset_xform(node)
+        np.testing.assert_allclose(transform.scale, np.ones(3), atol=1e-12)
+        np.testing.assert_allclose(quat_to_matrix(transform.rotation), np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(offset.matrix(), np.eye(4), atol=1e-12)
+
+    def test_the_pivot_becomes_the_object_frame_and_stays_where_it_was(self) -> None:
+        node = make_node(np.random.default_rng(43))
+        pivot_before = pivot_world(node).translation.copy()
+
+        transform, offset, vertices, faces = reset_xform(node)
+        node.transform, node.pivot_offset = transform, offset
+        node.vertices, node.faces = vertices, faces
+
+        np.testing.assert_allclose(pivot_world(node).translation, pivot_before, atol=1e-9)
+        np.testing.assert_allclose(node.transform.translation, pivot_before, atol=1e-9)
+        np.testing.assert_allclose(node.pivot_offset.matrix(), np.eye(4), atol=1e-12)
+
+    def test_a_mirrored_scale_has_its_winding_flipped_back(self) -> None:
+        """A negative determinant turns the mesh inside out unless the winding follows."""
+        node = make_node()
+        node.transform.scale = np.array([1.0, 1.0, -1.0])
+        faces_before = node.faces.copy()
+        _t, _o, _v, faces = reset_xform(node)
+        np.testing.assert_array_equal(faces, faces_before[:, ::-1])
+
+    def test_a_positive_scale_leaves_the_winding_alone(self) -> None:
+        node = make_node()
+        node.transform.scale = np.array([2.0, 3.0, 4.0])
+        _t, _o, _v, faces = reset_xform(node)
+        np.testing.assert_array_equal(faces, node.faces)
+
+    def test_it_is_idempotent(self) -> None:
+        node = make_node(np.random.default_rng(44))
+        for _ in range(2):
+            transform, offset, vertices, faces = reset_xform(node)
+            node.transform, node.pivot_offset = transform, offset
+            node.vertices, node.faces = vertices, faces
+        second = reset_xform(node)
+        np.testing.assert_allclose(second[0].matrix(), node.transform.matrix(), atol=1e-9)
+
+    def test_the_command_round_trips(self) -> None:
+        scene = Scene()
+        node = scene.add_node(make_node(np.random.default_rng(45)))
+        stack = CommandStack(scene)
+        before_transform = node.transform.matrix().copy()
+        before_vertices = node.vertices.copy()
+
+        transform, offset, vertices, faces = reset_xform(node)
+        stack.execute(ResetTransformCommand(node.node_id, transform, offset, vertices, faces))
+        assert not np.allclose(node.transform.matrix(), before_transform)
+
+        stack.undo()
+        np.testing.assert_allclose(node.transform.matrix(), before_transform, atol=1e-12)
+        np.testing.assert_array_equal(node.vertices, before_vertices)

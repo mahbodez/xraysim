@@ -31,64 +31,36 @@ from xraysim.core.logging_config import get_logger
 from xraysim.core.nodes import DetectorNode, MeshNode, Node, SourceNode, VolumeNode
 from xraysim.core.pivot import (
     PivotMode,
-    compose_rigid,
-    invert_rigid,
-    move_pivot,
-    offset_about_pivot,
+    apply_world_delta,
     pivot_world,
     rigid_part,
-    transform_about_pivot,
+    scale_about_pivot,
+    scale_frame,
+    selection_frame,
+    world_delta,
 )
 from xraysim.gui import MATERIAL_MIME_TYPE
 from xraysim.gui.gizmos.transform_gizmo import TransformGizmo
 from xraysim.gui.glsetup import GL_LIBRARY_CANDIDATES
 from xraysim.gui.viewport.camera import Camera
+from xraysim.gui.viewport.framebuffers import ViewportTargets, probe_capabilities
+from xraysim.gui.viewport.shaders import (
+    BACKGROUND_FRAGMENT,
+    GRID_FRAGMENT,
+    GRID_VERTEX,
+    ID_FRAGMENT,
+    ID_VERTEX,
+    MESH_FRAGMENT,
+    MESH_VERTEX,
+    OUTLINE_FRAGMENT,
+    RESOLVE_FRAGMENT,
+    SCREEN_VERTEX,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.scene import Scene
 
 logger = get_logger(__name__)
-
-VERTEX_SHADER = """
-#version 330
-uniform mat4 u_mvp;
-uniform mat4 u_model;
-in vec3 in_position;
-in vec3 in_normal;
-out vec3 v_normal;
-out vec3 v_world;
-void main() {
-    vec4 world = u_model * vec4(in_position, 1.0);
-    v_world = world.xyz;
-    v_normal = mat3(u_model) * in_normal;
-    gl_Position = u_mvp * vec4(in_position, 1.0);
-}
-"""
-
-FRAGMENT_SHADER = """
-#version 330
-uniform vec3 u_color;
-uniform vec3 u_eye;
-uniform float u_alpha;
-uniform int u_selected;
-in vec3 v_normal;
-in vec3 v_world;
-out vec4 f_color;
-void main() {
-    vec3 n = normalize(v_normal);
-    vec3 view = normalize(u_eye - v_world);
-    // Two-sided headlight plus a little rim, so unlit interiors stay readable.
-    float ndl = abs(dot(n, view));
-    float rim = pow(1.0 - ndl, 3.0) * 0.35;
-    vec3 base = u_color * (0.35 + 0.65 * ndl) + rim;
-    if (u_selected == 1) {
-        base = mix(base, vec3(1.0, 0.62, 0.15), 0.45);
-    } else if (u_selected == 2) {
-        base = mix(base, vec3(0.30, 0.85, 0.45), 0.55);
-    }
-    f_color = vec4(base, u_alpha);
-}
-"""
 
 FLAT_VERTEX = """
 #version 330
@@ -137,6 +109,47 @@ void main() {
 
 GIZMO_OVERLAY_ALPHA = 0.30
 
+CLICK_SLOP_PX = 4.0
+"""How far the cursor may travel and still count as a click rather than a drag.
+
+Alt + LMB is both "orbit" (the alias for Alt + MMB, kept because plenty of laptops and
+pens have no usable middle button) and "remove from selection" (the 3ds Max binding). The
+two coexist because a *click* and a *drag* are different gestures: below this threshold
+the press was a click and the few pixels of orbit it caused are imperceptible.
+"""
+
+
+def _set(program: Any, **uniforms: Any) -> None:
+    """Assign uniforms, ignoring any the compiler stripped.
+
+    GLSL removes uniforms that no active code path reads, and moderngl then raises
+    ``KeyError`` for them. Assigning one directly therefore couples every draw call to the
+    *current* body of the shader: adding an ``if`` that stops reading a uniform breaks the
+    Python side, at run time, in a way no test of the shader itself would catch.
+
+    This is not hypothetical -- an unused ``u_texel`` in the outline shader raised on every
+    frame, and because ``paintGL`` falls back rather than crashing, the only symptom was
+    that selection outlines, hover highlighting and MSAA all quietly stopped working.
+    """
+    members = program._members
+    for name, value in uniforms.items():
+        member = members.get(f"u_{name}")
+        if member is not None:
+            member.value = value
+
+
+def _write(program: Any, name: str, data: Any) -> None:
+    """``write`` a matrix uniform, ignoring one the compiler stripped."""
+    member = program._members.get(f"u_{name}")
+    if member is not None:
+        member.write(data)
+
+
+def _rgb(color: str) -> tuple[float, float, float]:
+    """``#rrggbb`` to a linear-ish 0..1 triple for a shader uniform."""
+    text = color.lstrip("#")
+    return tuple(int(text[i : i + 2], 16) / 255.0 for i in (0, 2, 4))  # type: ignore[return-value]
+
 
 class _NodeState:
     """The two transforms the pivot algebra needs, without a live node.
@@ -154,17 +167,49 @@ class _NodeState:
 
 
 class ShadingMode(enum.Enum):
-    """Viewport shading modes (section 10.2)."""
+    """The three viewport shading *families* (section 10.2).
+
+    A coarser grouping than ``viewport.shading.mode``, which names six looks. What
+    distinguishes these three is the render path taken, not the appearance: rasterized,
+    rasterized-as-lines, and "the camera is the detector and this is the renderer's
+    output". Everything that has to branch on the path branches on this.
+    """
 
     SHADED = "Shaded"
     WIREFRAME = "Wireframe"
     XRAY = "X-ray (ActiveShade)"
 
 
+SHADING_MODES: tuple[tuple[str, str], ...] = (
+    ("shaded", "Shaded"),
+    ("flat", "Flat"),
+    ("edged_faces", "Edged Faces"),
+    ("matcap", "Matcap"),
+    ("wireframe", "Wireframe"),
+    ("xray_activeshade", "X-ray (ActiveShade)"),
+)
+"""``viewport.shading.mode`` values and their menu labels, in display order."""
+
+_MODE_FAMILY = {
+    "wireframe": ShadingMode.WIREFRAME,
+    "xray_activeshade": ShadingMode.XRAY,
+}
+
+
+def shading_family(mode: str) -> ShadingMode:
+    """Which render path a ``viewport.shading.mode`` value takes."""
+    return _MODE_FAMILY.get(mode, ShadingMode.SHADED)
+
+
 class GLViewport(QOpenGLWidget):
     """The main 3D viewport widget."""
 
     selectionChanged = QtCore.Signal(str)
+    """The *active* node, or ``""``. Panels that edit one object listen to this."""
+
+    selectionSetChanged = QtCore.Signal(object)
+    """The whole selection as a ``list[str]``, active member last (section 2.5)."""
+
     transformChanging = QtCore.Signal(str)
     """Emitted continuously during a gizmo drag, for real-time ActiveShade."""
 
@@ -179,41 +224,75 @@ class GLViewport(QOpenGLWidget):
     visibilityRequested = QtCore.Signal(bool)
     """``True`` hides the selection, ``False`` unhides everything."""
 
+    hoverChanged = QtCore.Signal(str)
+    """The node under the cursor, or ``""``. Drives the Scene Explorer's row highlight."""
+
     pivotDragFinished = QtCore.Signal(str, object)
     """"Affect Pivot Only" drag: the new pivot frame in world space."""
 
     objectDragFinished = QtCore.Signal(str, object, object)
     """"Affect Object Only" drag: the new ``(transform, pivot_offset)`` pair."""
 
+    selectionDragFinished = QtCore.Signal(object)
+    """A drag that moved more than one node: ``[(node_id, transform, offset), ...]``."""
+
     def __init__(self, scene: Scene, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.scene = scene
         self.camera = Camera()
-        self.shading = ShadingMode.SHADED
-        self.show_grid = True
-        self.edged_faces = False
-        self.selected_id: str | None = None
+        # Ordered, with the *active* node last: the one panels edit, and the one whose
+        # frame orients a local-space gizmo. Ordinary single selection is the one-element
+        # case of this list, not a separate code path.
+        self._selection: list[str] = []
         self.lock_selection = False
         self.snap_enabled = False
         self.angle_snap_enabled = False
         self.snap_step_mm = 10.0
         self.angle_snap_deg = 5.0
-        self.xray_invert = False
         self.pivot_mode: PivotMode = PivotMode.NORMAL
         """Which frame the gizmo edits (spec v2 section 7.3)."""
 
         self.gizmo = TransformGizmo()
-        self._drag_start_transform: Any = None
-        self._drag_start_offset: Any = None
+        self._drag_start_frame: Any = None
+        self._drag_start_states: dict[str, _NodeState] = {}
 
         self._ctx: Any = None
         self._prog: Any = None
         self._flat: Any = None
         self._image_prog: Any = None
+        self._grid_prog: Any = None
+        self._id_prog: Any = None
+        self._outline_prog: Any = None
+        self._resolve_prog: Any = None
+        self._background_prog: Any = None
         self._mesh_cache: dict[str, Any] = {}
+        self._id_cache: dict[str, Any] = {}
         self._grid_vao: Any = None
+        self._screen_vao: dict[int, Any] = {}
         self._image_texture: Any = None
         self._image_vao: Any = None
+        self._flag_texture: Any = None
+        self.targets = ViewportTargets()
+        self.capabilities: Any = None
+        self._effective_samples = 1
+        self._offscreen_disabled = False
+        self._last_render_scale = 1.0
+        self._frame_ms = 0.0
+        self._pass_ms: dict[str, float] = {}
+        self._pivot_labels: list[tuple[NDArray[np.float64], str]] = []
+
+        # Hover state (section 2.2): the ID buffer is sampled inside paintGL, right after
+        # the ID pass, so hover costs no extra pipeline flush of its own.
+        self.hovered_id: str | None = None
+        self._hover_request: QtCore.QPointF | None = None
+        self._hover_pending: str | None = None
+        self._hover_timer = QtCore.QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.timeout.connect(self._commit_hover)
+        self._id_order: list[str] = []
+        self._navigating_until = QtCore.QElapsedTimer()
+        self._navigating_until.start()
+        self._unsubscribe: list[Any] = []
         self._xray_image: NDArray[np.float64] | None = None
         self._xray_object_id: NDArray[np.int32] | None = None
         self._xray_object_ids: list[str] = []
@@ -223,7 +302,23 @@ class GLViewport(QOpenGLWidget):
 
         self._last_pos = QtCore.QPointF()
         self._navigation: str | None = None
+        self._navigation_origin: QtCore.QPointF | None = None
+        self._navigation_click: str | None = None
         self._drop_target_id: str | None = None
+
+        # Marquee (rubber-band) selection. The selection as it stood *before* the press is
+        # kept so the region result is applied to that, not to what the press-click left
+        # behind -- otherwise a Ctrl+drag toggles the object under the cursor twice.
+        self._marquee_origin: QtCore.QPointF | None = None
+        self._marquee_active = False
+        """Tracked separately from the rubber band's visibility, which is also False
+        whenever the parent window is not shown -- true of every headless test."""
+
+        self._marquee_mode = "replace"
+        self._marquee_before: list[str] = []
+        self._rubber_band = QtWidgets.QRubberBand(
+            QtWidgets.QRubberBand.Shape.Rectangle, self
+        )
         self._pick_cycle_ids: tuple[str, ...] = ()
         self._pick_cycle_index = -1
         self._pick_cycle_pos: QtCore.QPointF | None = None
@@ -258,6 +353,72 @@ class GLViewport(QOpenGLWidget):
         self._badge.hide()
 
     # ------------------------------------------------------------------ modes
+    # Shading, grid visibility and X-ray polarity live in the settings store and *only*
+    # there. They used to be plain attributes as well, which meant three sources of truth
+    # for one piece of state: the toolbar combo wrote the attribute, Preferences wrote the
+    # setting, and whichever the renderer happened to read won. That is why choosing
+    # 'xray_activeshade' in Preferences did nothing at all.
+    @property
+    def shading_mode(self) -> str:
+        """The active ``viewport.shading.mode`` value."""
+        return str(self.config.shading.mode)
+
+    @shading_mode.setter
+    def shading_mode(self, mode: str) -> None:
+        from xraysim.core.settings import settings
+
+        settings().set("viewport.shading.mode", mode)
+
+    @property
+    def shading(self) -> ShadingMode:
+        """Which render path the current mode takes."""
+        return shading_family(self.shading_mode)
+
+    @shading.setter
+    def shading(self, family: ShadingMode) -> None:
+        # Setting the family keeps the current look where it can: switching to Shaded from
+        # X-ray should not silently discard a Matcap or Flat choice made earlier.
+        if family is shading_family(self.shading_mode):
+            return
+        self.shading_mode = {
+            ShadingMode.WIREFRAME: "wireframe",
+            ShadingMode.XRAY: "xray_activeshade",
+        }.get(family, "shaded")
+
+    @property
+    def edged_faces(self) -> bool:
+        """True in the Edged Faces mode (F4)."""
+        return self.shading_mode == "edged_faces"
+
+    @edged_faces.setter
+    def edged_faces(self, on: bool) -> None:
+        if on:
+            self.shading_mode = "edged_faces"
+        elif self.shading_mode == "edged_faces":
+            self.shading_mode = "shaded"
+
+    @property
+    def show_grid(self) -> bool:
+        """Grid visibility (G)."""
+        return bool(self.config.grid.visible)
+
+    @show_grid.setter
+    def show_grid(self, on: bool) -> None:
+        from xraysim.core.settings import settings
+
+        settings().set("viewport.grid.visible", bool(on))
+
+    @property
+    def xray_invert(self) -> bool:
+        """Radiographic polarity of the ActiveShade image."""
+        return bool(self.config.color.xray_invert)
+
+    @xray_invert.setter
+    def xray_invert(self, invert: bool) -> None:
+        from xraysim.core.settings import settings
+
+        settings().set("viewport.color.xray_invert", bool(invert))
+
     @property
     def gizmo_mode(self) -> str:
         """Current transform mode as a string (``select`` / ``move`` / ...)."""
@@ -292,7 +453,7 @@ class GLViewport(QOpenGLWidget):
         looking for it: leaving a mode must be obvious, not discovered.
         """
         parts = [p for p in (self.pivot_mode.label, self._preview_badge_text()) if p]
-        if not parts:
+        if not parts or not self.config.helpers.mode_badge:
             self._badge.hide()
             return
         self._badge.setText("   ".join(parts))
@@ -307,10 +468,13 @@ class GLViewport(QOpenGLWidget):
 
     def set_projection(self, orthographic: bool) -> None:
         """Switch between perspective and orthographic projection without moving the camera."""
+        from xraysim.core.settings import settings
+
         if self.camera.orthographic == orthographic:
             self._sync_projection_combo()
             return
         self.camera.orthographic = bool(orthographic)
+        settings().set("viewport.camera.orthographic", bool(orthographic))
         self._sync_projection_combo()
         kind = "Orthographic" if self.camera.orthographic else "Perspective"
         self.statusMessage.emit(f"Projection: {kind}")
@@ -319,7 +483,12 @@ class GLViewport(QOpenGLWidget):
 
     def apply_standard_view(self, name: str) -> None:
         """Named camera view (T/L/F/P); syncs the projection combo with Max-style defaults."""
+        from xraysim.core.settings import settings
+
         self.camera.set_standard_view(name)
+        # A standard view picks its own projection, and that choice has to reach the
+        # setting or the next config reload would undo it.
+        settings().set("viewport.camera.orthographic", bool(self.camera.orthographic))
         self._sync_projection_combo()
         self.cameraChanged.emit()
         self.update()
@@ -371,8 +540,9 @@ class GLViewport(QOpenGLWidget):
         try:
             self._ctx = self._create_context()
             self._ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
+            self.capabilities = probe_capabilities(self._ctx)
             self._prog = self._ctx.program(
-                vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER
+                vertex_shader=MESH_VERTEX, fragment_shader=MESH_FRAGMENT
             )
             self._flat = self._ctx.program(
                 vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT
@@ -380,8 +550,24 @@ class GLViewport(QOpenGLWidget):
             self._image_prog = self._ctx.program(
                 vertex_shader=IMAGE_VERTEX, fragment_shader=IMAGE_FRAGMENT
             )
+            self._grid_prog = self._ctx.program(
+                vertex_shader=GRID_VERTEX, fragment_shader=GRID_FRAGMENT
+            )
+            self._id_prog = self._ctx.program(
+                vertex_shader=ID_VERTEX, fragment_shader=ID_FRAGMENT
+            )
+            self._outline_prog = self._ctx.program(
+                vertex_shader=SCREEN_VERTEX, fragment_shader=OUTLINE_FRAGMENT
+            )
+            self._resolve_prog = self._ctx.program(
+                vertex_shader=SCREEN_VERTEX, fragment_shader=RESOLVE_FRAGMENT
+            )
+            self._background_prog = self._ctx.program(
+                vertex_shader=SCREEN_VERTEX, fragment_shader=BACKGROUND_FRAGMENT
+            )
             self._build_grid()
             self._build_image_quad()
+            self._subscribe_to_settings()
         except Exception as exc:
             self._ctx = None
             self._gl_error = str(exc)
@@ -398,6 +584,101 @@ class GLViewport(QOpenGLWidget):
         logger.info(
             "viewport GL: %s | %s", self.renderer_name, self._ctx.info.get("GL_VERSION", "?")
         )
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        """Run the GL frame, then draw the text overlays on top with QPainter.
+
+        Text is the one thing not worth doing in GL here. A glyph atlas, its cache and its
+        DPI handling would be several hundred lines to reproduce something Qt already does
+        correctly at every scale factor; and these overlays are diagnostic, not part of the
+        rendered image.
+        """
+        super().paintEvent(event)
+        if self._ctx is None:
+            return
+        try:
+            self._paint_text_overlays()
+        except Exception as exc:  # pragma: no cover - platform dependent
+            logger.debug("text overlay skipped: %s", exc)
+
+    def _paint_text_overlays(self) -> None:
+        """Pivot labels and the frame-statistics overlay (section 1.5)."""
+        helpers = self.config.helpers
+        labels = self._pivot_labels if helpers.pivot_labels else []
+        stats = self._stats_lines() if helpers.stats_overlay else []
+        if not labels and not stats:
+            return
+
+        painter = QtGui.QPainter(self)
+        try:
+            font = painter.font()
+            font.setPointSizeF(max(font.pointSizeF() - 1.0, 7.0))
+            painter.setFont(font)
+
+            if labels:
+                aspect = self.width() / max(self.height(), 1)
+                vp = self.camera.view_projection(aspect)
+                painter.setPen(QtGui.QColor("#e8d9a8"))
+                for position, name in labels:
+                    point = self._project_to_widget(position, vp)
+                    if point is not None:
+                        painter.drawText(point + QtCore.QPointF(6.0, -6.0), name)
+
+            if stats:
+                metrics = painter.fontMetrics()
+                width = max(metrics.horizontalAdvance(line) for line in stats) + 16
+                height = metrics.height() * len(stats) + 12
+                box = QtCore.QRectF(8.0, 34.0, float(width), float(height))
+                painter.fillRect(box, QtGui.QColor(16, 18, 20, 190))
+                painter.setPen(QtGui.QColor("#c9d3de"))
+                for index, line in enumerate(stats):
+                    painter.drawText(
+                        QtCore.QPointF(
+                            box.left() + 8.0,
+                            box.top() + 8.0 + metrics.ascent() + index * metrics.height(),
+                        ),
+                        line,
+                    )
+        finally:
+            painter.end()
+
+    def _project_to_widget(
+        self, point: NDArray[np.float64], vp: NDArray[np.float64]
+    ) -> QtCore.QPointF | None:
+        """World point to widget pixels, or ``None`` when it is behind the camera."""
+        clip = np.asarray(vp, dtype=np.float64) @ np.array([*point, 1.0])
+        if clip[3] <= 1e-9:
+            return None
+        ndc = clip[:2] / clip[3]
+        return QtCore.QPointF(
+            float((ndc[0] + 1.0) * 0.5 * self.width()),
+            float((1.0 - ndc[1]) * 0.5 * self.height()),
+        )
+
+    def _stats_lines(self) -> list[str]:
+        """What the statistics overlay reports.
+
+        CPU wall time per pass, and labelled as such. Reporting these as GPU times would
+        need timer queries; quoting the CPU submit time as if it were the GPU cost is the
+        kind of number that sends someone optimising the wrong pass for a week.
+        """
+        triangles = sum(
+            int(n.n_triangles) for n in self.scene
+            if isinstance(n, MeshNode) and n.visible
+        )
+        lines = [
+            f"frame        {self._frame_ms:6.2f} ms  (CPU submit)",
+            f"raster       {self._pass_ms.get('raster', 0.0):6.2f} ms",
+            f"object ids   {self._pass_ms.get('ids', 0.0):6.2f} ms",
+            f"resolve      {self._pass_ms.get('resolve', 0.0):6.2f} ms",
+            f"outline      {self._pass_ms.get('outline', 0.0):6.2f} ms",
+            f"overlays     {self._pass_ms.get('overlay', 0.0):6.2f} ms",
+            f"MSAA         {self._effective_samples}x"
+            + (f"  (of {self.capabilities.max_samples} max)" if self.capabilities else ""),
+            f"render scale {self._last_render_scale:.2f}",
+            f"objects      {len(self._id_order)} picked  |  {triangles} triangles",
+        ]
+        return lines
 
     def _paint_gl_error(self) -> None:
         """Paint an explanation over the viewport when there is no GL context.
@@ -439,24 +720,105 @@ class GLViewport(QOpenGLWidget):
         )
         painter.end()
 
+    # ------------------------------------------------------------------ settings
+    @property
+    def config(self) -> Any:
+        """A snapshot of the ``viewport.*`` settings (spec v2 section 1.6).
+
+        Read as a plain dataclass rather than through the store, so the render loop does
+        not do a dictionary lookup per uniform. Refreshed by the subscription below.
+        """
+        if getattr(self, "_config", None) is None:
+            self.reload_config()
+        return self._config
+
+    def reload_config(self) -> None:
+        """Re-read the settings snapshot and push the camera half of it into the camera."""
+        from xraysim.core.settings import ViewportSettings, settings
+
+        self._config = settings().snapshot(ViewportSettings, "viewport")
+        self._apply_camera_config()
+
+    def _apply_camera_config(self) -> None:
+        """Copy ``viewport.camera.*`` onto the camera object.
+
+        The camera is a plain dataclass with no knowledge of settings -- it is the Qt-free
+        half of navigation and stays that way -- so somebody has to carry the values
+        across, and this is the one place that does.
+        """
+        camera = self.camera
+        config = self._config
+        camera.fov_y_deg = float(config.camera.fov_deg)
+        if bool(config.camera.orthographic) != camera.orthographic:
+            camera.orthographic = bool(config.camera.orthographic)
+            # Reachable during __init__, before the corner control exists: the first
+            # config read happens while the widget is still being built.
+            if getattr(self, "_projection_combo", None) is not None:
+                self._sync_projection_combo()
+        if not config.camera.auto_clip:
+            camera.near = float(config.camera.near_clip)
+            camera.far = float(config.camera.far_clip)
+
+    def _update_auto_clip(self) -> None:
+        """Derive near/far from the scene each frame, when asked to.
+
+        A fixed 1 mm / 100 m pair is a far/near ratio of 1e5, which collapses a 24-bit
+        depth buffer to roughly nothing near the far plane -- objects flicker through each
+        other at SID distances. Fitting the planes to what is actually in view keeps the
+        ratio in the thousands.
+        """
+        if not self.config.camera.auto_clip:
+            return
+        lo, hi = self.scene.bounds(renderable_only=False)
+        radius = max(float(np.linalg.norm(np.asarray(hi) - np.asarray(lo))) * 0.5, 1.0)
+        distance = max(float(self.camera.distance), 1.0)
+        self.camera.far = (distance + radius) * 4.0
+        self.camera.near = max(self.camera.far * 1e-4, (distance - radius) * 0.05, 0.05)
+
+    def _orbit_focus(self, pos: QtCore.QPointF) -> None:
+        """Move the orbit target according to ``viewport.camera.focal_point``.
+
+        ``fixed`` leaves the target alone -- the camera keeps orbiting whatever it was
+        already orbiting, which is the behaviour you want while framing a shot and the
+        wrong one while inspecting anatomy.
+        """
+        policy = str(self.config.camera.focal_point)
+        if policy == "fixed":
+            return
+        if policy == "selection":
+            nodes = self.selected_nodes()
+            if nodes:
+                bounds = [n.bounds_world() for n in nodes]
+                lo = np.min([b[0] for b in bounds], axis=0)
+                hi = np.max([b[1] for b in bounds], axis=0)
+                self.camera.target = (np.asarray(lo) + np.asarray(hi)) * 0.5
+            return
+        if policy == "cursor":
+            node = self.scene.get(self._pick_id(pos) or "")
+            if node is not None:
+                lo, hi = node.bounds_world()
+                self.camera.target = (np.asarray(lo) + np.asarray(hi)) * 0.5
+            return
+        self.camera.target = np.asarray(self.scene.center(), dtype=np.float64)
+
+    def _subscribe_to_settings(self) -> None:
+        """Repaint when any ``viewport.*`` setting changes -- no polling (section 5.5)."""
+        from xraysim.core.settings import settings
+
+        def _on_change(_event: Any) -> None:
+            self.reload_config()
+            self.refresh_badge()
+            self.update()
+
+        self._unsubscribe.append(settings().subscribe("viewport.*", _on_change))
+        self.reload_config()
+
     def _build_grid(self) -> None:
-        """Construction grid on the LPS XY plane, with highlighted axes."""
-        lines: list[list[float]] = []
-        extent = 500.0
-        step = 50.0
-        n = int(extent / step)
-        for i in range(-n, n + 1):
-            c = i * step
-            major = i == 0
-            colour = [0.45, 0.45, 0.45] if major else [0.27, 0.27, 0.27]
-            x_colour = [0.55, 0.25, 0.25] if major else colour
-            y_colour = [0.25, 0.55, 0.25] if major else colour
-            lines += [[-extent, c, 0.0, *x_colour], [extent, c, 0.0, *x_colour]]
-            lines += [[c, -extent, 0.0, *y_colour], [c, extent, 0.0, *y_colour]]
-        data = np.asarray(lines, dtype=np.float32).ravel()
-        vbo = self._ctx.buffer(data.tobytes())
+        """One quad; the grid itself is analytic in the fragment shader (section 1.3)."""
+        quad = np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype=np.float32)
+        vbo = self._ctx.buffer(quad.tobytes())
         self._grid_vao = self._ctx.vertex_array(
-            self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
+            self._grid_prog, [(vbo, "2f", "in_position")]
         )
 
     def _build_image_quad(self) -> None:
@@ -469,37 +831,68 @@ class GLViewport(QOpenGLWidget):
             self._image_prog, [(vbo, "2f 2f", "in_position", "in_uv")]
         )
 
-    def _mesh_buffers(self, node: MeshNode) -> Any:
-        """Upload (and cache) a mesh's vertex/normal buffers."""
+    def _mesh_buffers(self, node: MeshNode) -> tuple[Any, Any]:
+        """Upload (and cache) a mesh's position/normal/barycentric buffers.
+
+        The barycentric attribute is what makes "edged faces" a shading option rather than
+        a second draw call: the fragment shader knows its distance to the nearest edge, so
+        there is no wireframe pass, no polygon offset and no z-fighting.
+        """
         key = f"{node.node_id}:{node.faces.shape[0]}"
         cached = self._mesh_cache.get(key)
         if cached is not None:
-            return cached
+            return cached, self._id_cache[key]
 
         v = np.asarray(node.vertices, dtype=np.float32)
         f = np.asarray(node.faces, dtype=np.int32)
         tri = v[f]
-        normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-        normals = normals / np.maximum(lengths, 1e-12)
-        normals = np.repeat(normals, 3, axis=0).astype(np.float32)
+        face_normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+
+        # Smooth, area-weighted vertex normals. Uploading *face* normals here instead --
+        # which is what this did -- bakes faceting into the buffer, and then the "flat"
+        # shading mode has nothing left to flatten: every mode renders identically and the
+        # setting looks broken. The cross product is already area-weighted (its length is
+        # twice the triangle area), so accumulating it unnormalised is the weighting.
+        vertex_normals = np.zeros_like(v, dtype=np.float64)
+        for corner in range(3):
+            np.add.at(vertex_normals, f[:, corner], face_normals)
+        lengths = np.linalg.norm(vertex_normals, axis=1, keepdims=True)
+        # A vertex whose faces cancel out -- a degenerate or non-manifold seam -- has no
+        # meaningful smooth normal, so it falls back to the face normal of one of them.
+        degenerate = (lengths < 1e-12).ravel()
+        vertex_normals = vertex_normals / np.maximum(lengths, 1e-12)
+        normals = vertex_normals[f].reshape(-1, 3)
+        if degenerate.any():
+            face_unit = face_normals / np.maximum(
+                np.linalg.norm(face_normals, axis=1, keepdims=True), 1e-12
+            )
+            fallback = np.repeat(face_unit, 3, axis=0)
+            normals = np.where(degenerate[f].reshape(-1, 1), fallback, normals)
+        normals = normals.astype(np.float32)
         positions = tri.reshape(-1, 3).astype(np.float32)
-        data = np.hstack([positions, normals]).ravel()
+        bary = np.tile(np.eye(3, dtype=np.float32), (tri.shape[0], 1))
+        data = np.hstack([positions, normals, bary]).ravel()
 
         vbo = self._ctx.buffer(data.tobytes())
         vao = self._ctx.vertex_array(
-            self._prog, [(vbo, "3f 3f", "in_position", "in_normal")]
+            self._prog, [(vbo, "3f 3f 3f", "in_position", "in_normal", "in_bary")]
+        )
+        id_vao = self._ctx.vertex_array(
+            self._id_prog, [(vbo, "3f 3x4 3x4", "in_position")]
         )
         self._mesh_cache[key] = vao
-        return vao
+        self._id_cache[key] = id_vao
+        return vao, id_vao
 
     def invalidate_mesh_cache(self, node_id: str | None = None) -> None:
         """Drop cached GL buffers after a geometry change."""
         if node_id is None:
             self._mesh_cache.clear()
+            self._id_cache.clear()
         else:
-            for key in [k for k in self._mesh_cache if k.startswith(f"{node_id}:")]:
-                del self._mesh_cache[key]
+            for cache in (self._mesh_cache, self._id_cache):
+                for key in [k for k in cache if k.startswith(f"{node_id}:")]:
+                    del cache[key]
 
     # ------------------------------------------------------------------ painting
     def resizeGL(self, w: int, h: int) -> None:
@@ -516,8 +909,6 @@ class GLViewport(QOpenGLWidget):
 
     def paintGL(self) -> None:
         """Draw one frame, or the reason there is no frame."""
-        import moderngl
-
         if self._ctx is None:
             self._paint_gl_error()
             return
@@ -528,24 +919,103 @@ class GLViewport(QOpenGLWidget):
         # simply black -- with no error anywhere, because nothing actually failed.
         if self._qt_fbo is None:
             self._qt_fbo = self._ctx.detect_framebuffer(self.defaultFramebufferObject())
-        self._qt_fbo.use()
-
-        self._ctx.clear(0.16, 0.16, 0.17, 1.0)
 
         if self.shading is ShadingMode.XRAY:
+            self._qt_fbo.use()
+            self._ctx.clear(0.16, 0.16, 0.17, 1.0)
             self._draw_xray()
+            self._draw_overlays(self.width() / max(self.height(), 1))
             return
 
-        aspect = self.width() / max(self.height(), 1)
+        try:
+            self._paint_offscreen()
+        except Exception as exc:  # pragma: no cover - driver dependent
+            # Same philosophy as initializeGL: a driver quirk in the multi-pass path must
+            # degrade to a plain viewport, never to a blank widget or a hard crash. The
+            # targets are dropped so the fallback is taken from here on rather than
+            # rediscovered every frame.
+            logger.warning("offscreen viewport path failed, falling back: %s", exc)
+            self.targets.release()
+            self._offscreen_disabled = True
+            self._paint_direct()
+
+    def _paint_offscreen(self) -> None:
+        """The multi-pass path: geometry, IDs, resolve, outlines (section 1.2)."""
+        import time
+
+        started = time.perf_counter()
+        marks: list[tuple[str, float]] = []
+
+        def mark(name: str) -> None:
+            marks.append((name, time.perf_counter()))
+
+        config = self.config
+        interactive = self._is_interactive()
+        scale = self._render_scale(config, interactive)
+        self._last_render_scale = scale
+        ratio = self.devicePixelRatioF()
+        size = (
+            max(int(self.width() * ratio * scale), 1),
+            max(int(self.height() * ratio * scale), 1),
+        )
+        self._update_auto_clip()
+        samples = self._requested_samples(config, interactive)
+        if not self._offscreen_disabled:
+            self.targets.ensure(self._ctx, size, samples)
+        if not self.targets.valid:
+            # No offscreen targets on this driver: fall back to drawing straight into
+            # Qt's framebuffer. Worse-looking, never broken.
+            self._paint_direct()
+            return
+        self._effective_samples = self.targets.samples
+
+        aspect = size[0] / max(size[1], 1)
         vp = self.camera.view_projection(aspect).astype(np.float32)
 
-        if self.show_grid:
-            self._flat["u_mvp"].write(vp.T.tobytes())
-            self._flat["u_alpha"].value = 0.85
-            self._grid_vao.render(moderngl.LINES)
+        target = self.targets.geometry_target()
+        target.use()
+        self._ctx.viewport = (0, 0, *size)
+        self._ctx.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
+        self._draw_background(config)
+        self._draw_scene(config, vp, size)
+        self.targets.resolve()
+        mark("raster")
 
-        wireframe = self.shading is ShadingMode.WIREFRAME
+        self._draw_id_pass(vp, size)
+        self._sample_hover(size, ratio, scale)
+        mark("ids")
+
+        # Present: resolved colour, optional FXAA, then the screen-space outline and the
+        # overlays that must not be anti-aliased into the ID buffer.
+        self._qt_fbo.use()
+        self._ctx.viewport = (
+            0, 0, max(int(self.width() * ratio), 1), max(int(self.height() * ratio), 1)
+        )
+        self._ctx.clear(0.0, 0.0, 0.0, 1.0)
+        self._present(config, size)
+        mark("resolve")
+        self._draw_outlines(config, size)
+        mark("outline")
+        self._draw_overlays(self.width() / max(self.height(), 1), vp)
+        mark("overlay")
+
+        previous = started
+        for name, at in marks:
+            self._pass_ms[name] = (at - previous) * 1000.0
+            previous = at
+        self._frame_ms = (previous - started) * 1000.0
+
+    def _draw_scene(self, config: Any, vp: NDArray[np.float32], size: tuple[int, int]) -> None:
+        """Grid and geometry into the (possibly multisampled) geometry target."""
+        import moderngl
+
+        if config.grid.visible:
+            self._draw_grid(config, vp, size)
+
+        wireframe = config.shading.mode == "wireframe"
         self._ctx.wireframe = wireframe
+        if config.shading.backface_culling and not wireframe:
+            self._ctx.enable(moderngl.CULL_FACE)
 
         for node in self.scene:
             if not node.visible:
@@ -553,62 +1023,365 @@ class GLViewport(QOpenGLWidget):
             if isinstance(node, MeshNode) and node.n_triangles:
                 self._draw_mesh(node, vp)
             elif isinstance(node, VolumeNode) and node.density.size:
-                self._draw_volume_box(node, vp)
-            elif isinstance(node, (SourceNode, DetectorNode)):
+                if config.volume.show_bbox or config.helpers.show_volume_bounds:
+                    self._draw_volume_box(node, vp)
+            elif (
+                (isinstance(node, SourceNode) and config.helpers.show_source)
+                or (isinstance(node, DetectorNode) and config.helpers.show_detector)
+            ):
                 self._draw_gadget(node, vp)
 
-        if self.edged_faces and not wireframe:
-            self._ctx.wireframe = True
-            for node in self.scene:
-                if isinstance(node, MeshNode) and node.visible and node.n_triangles:
-                    self._draw_mesh(node, vp, edge_pass=True)
-            self._ctx.wireframe = False
-
+        self._ctx.disable(moderngl.CULL_FACE)
         self._ctx.wireframe = False
-        self._draw_gizmo(vp)
-        self._draw_view_cube(aspect)
+        self._draw_beam_helpers(config, vp)
+
+    def _paint_direct(self) -> None:
+        """Fallback path when offscreen targets could not be created."""
+        self._update_auto_clip()
+        aspect = self.width() / max(self.height(), 1)
+        vp = self.camera.view_projection(aspect).astype(np.float32)
+        self._qt_fbo.use()
+        self._ctx.clear(0.16, 0.16, 0.17, 1.0)
+        self._draw_scene(self.config, vp, (self.width(), self.height()))
+        self._draw_overlays(aspect, vp)
+
+    def _draw_overlays(self, aspect: float, vp: NDArray[np.float32] | None = None) -> None:
+        """Gizmo, pivots and the ViewCube, drawn last and never into the ID buffer."""
+        helpers = self.config.helpers
+        if vp is not None:
+            self._draw_gizmo(vp)
+            if helpers.world_axes:
+                self._draw_world_axes(vp)
+            if helpers.safe_frame:
+                self._draw_safe_frame(aspect)
+        if helpers.view_cube:
+            self._draw_view_cube(aspect)
+
+    # ------------------------------------------------------------------ quality
+    def _is_interactive(self) -> bool:
+        """True while the camera or a gizmo is being driven."""
+        return self._navigation is not None or self.gizmo.dragging
+
+    def _render_scale(self, config: Any, interactive: bool) -> float:
+        """Supersampling factor, downgraded while navigating if configured."""
+        if interactive and config.aa.interactive_downgrade:
+            return float(config.performance.interactive_render_scale)
+        if config.aa.mode == "ssaa":
+            return float(config.aa.render_scale)
+        return 1.0
+
+    def _requested_samples(self, config: Any, interactive: bool) -> int:
+        """MSAA sample count, clamped to what the driver reports (section 1.2)."""
+        if interactive and config.aa.interactive_downgrade:
+            return 1
+        if config.aa.mode not in ("msaa", "msaa+fxaa"):
+            return 1
+        requested = int(config.aa.msaa_samples)
+        if self.capabilities is None:
+            return max(1, requested)
+        return self.capabilities.clamp_samples(requested)
+
+    @property
+    def effective_samples(self) -> int:
+        """The sample count actually in use, for Preferences and diagnostics."""
+        return self._effective_samples
+
+    # ------------------------------------------------------------------ passes
+    def _screen_quad(self, program: Any) -> Any:
+        """A cached full-screen triangle strip for one program."""
+        key = id(program)
+        vao = self._screen_vao.get(key)
+        if vao is None:
+            quad = np.array(
+                [-1, -1, 0, 0,  1, -1, 1, 0,  -1, 1, 0, 1,  1, 1, 1, 1], dtype=np.float32
+            )
+            vbo = self._ctx.buffer(quad.tobytes())
+            vao = self._ctx.vertex_array(
+                program, [(vbo, "2f 2f", "in_position", "in_uv")]
+            )
+            self._screen_vao[key] = vao
+        return vao
+
+    def _draw_background(self, config: Any) -> None:
+        """Solid or gradient background, drawn with the depth test off."""
+        import moderngl
+
+        style = {"solid": 0, "gradient_vertical": 1, "gradient_horizontal": 2}
+        self._ctx.disable(moderngl.DEPTH_TEST)
+        _set(
+            self._background_prog,
+            top=_rgb(config.background.color_top),
+            bottom=_rgb(config.background.color_bottom),
+            style=style.get(config.background.style, 1),
+            # The ground plane darkens the lower half of the *background*, below the
+            # horizon of the grid plane, so a scene with nothing in it still reads as
+            # having an up direction.
+            ground=1 if config.background.ground_plane else 0,
+            horizon=float(self._horizon_ndc()),
+        )
+        self._screen_quad(self._background_prog).render(mode=5)
+        self._ctx.enable(moderngl.DEPTH_TEST)
+
+    def _horizon_ndc(self) -> float:
+        """Where the grid plane crosses the screen, in 0..1 from the bottom edge."""
+        aspect = self.width() / max(self.height(), 1)
+        vp = self.camera.view_projection(aspect)
+        # A point far along the camera's forward direction, projected onto the grid plane.
+        far = np.asarray(self.camera.target, dtype=np.float64).copy()
+        plane = str(self.config.grid.plane)
+        axis = {"XY": 2, "XZ": 1, "YZ": 0}.get(plane, 2)
+        far[axis] = 0.0
+        clip = vp @ np.array([*far, 1.0])
+        if clip[3] <= 1e-9:
+            return 0.5
+        return float(np.clip((clip[1] / clip[3] + 1.0) * 0.5, 0.0, 1.0))
+
+    def _draw_grid(self, config: Any, vp: NDArray[np.float32], size: tuple[int, int]) -> None:
+        """The analytic grid (section 1.3)."""
+        import moderngl
+
+        grid = config.grid
+        planes = {"XY": 0, "XZ": 1, "YZ": 2}
+        far = max(float(self.camera.distance) * 12.0, 1000.0)
+        centre = np.asarray(self.camera.target, dtype=np.float64)
+
+        _write(self._grid_prog, "mvp", vp.T.astype(np.float32).tobytes())
+        _set(self._grid_prog, center=tuple(float(v) for v in centre))
+        _set(self._grid_prog, extent=far)
+        _set(self._grid_prog, plane=planes.get(grid.plane, 0))
+        _set(self._grid_prog, spacing=float(grid.spacing_mm))
+        _set(self._grid_prog, subdivisions=int(grid.subdivisions))
+        _set(self._grid_prog, adaptive=1 if grid.adaptive else 0)
+        _set(self._grid_prog, major=_rgb(grid.major_color))
+        _set(self._grid_prog, minor=_rgb(grid.minor_color))
+        _set(self._grid_prog, axis_highlight=1 if grid.axis_highlight else 0)
+        _set(self._grid_prog, axis_a=(0.80, 0.28, 0.28))
+        _set(self._grid_prog, axis_b=(0.30, 0.75, 0.32))
+        _set(self._grid_prog, fade_start=float(grid.fade_start))
+        _set(self._grid_prog, fade_end=float(grid.fade_end))
+        _set(self._grid_prog, far=far)
+        _set(self._grid_prog, eye=tuple(float(v) for v in self.camera.eye))
+        if not grid.draw_behind:
+            self._ctx.disable(moderngl.DEPTH_TEST)
+        self._grid_vao.render(mode=5)
+        self._ctx.enable(moderngl.DEPTH_TEST)
+        _ = size
+
+    def _draw_id_pass(self, vp: NDArray[np.float32], size: tuple[int, int]) -> None:
+        """Render object IDs at one sample per pixel (section 1.2, 2.1)."""
+        import moderngl
+
+        if self.targets.id_fbo is None:
+            return
+        self.targets.id_fbo.use()
+        self._ctx.viewport = (0, 0, *size)
+        # -1 means "no object". The attachment is R32F rather than R32I precisely so this
+        # is an ordinary float clear: the integer clear path is one several drivers get
+        # wrong, and float32 is exact for every ID a scene will ever hold.
+        self.targets.id_fbo.clear(-1.0, -1.0, -1.0, -1.0, depth=1.0)
+        self._ctx.disable(moderngl.BLEND)
+
+        self._id_order = []
+        for node in self.scene:
+            if not node.visible:
+                continue
+            if isinstance(node, MeshNode) and node.n_triangles:
+                _shaded, id_vao = self._mesh_buffers(node)
+                model = node.transform.matrix().astype(np.float32)
+                _write(self._id_prog, "mvp", (vp @ model).T.astype(np.float32).tobytes())
+                _set(self._id_prog, id=float(len(self._id_order)))
+                id_vao.render(moderngl.TRIANGLES)
+                self._id_order.append(node.node_id)
+        self._ctx.enable(moderngl.BLEND)
+
+    def _present(self, config: Any, size: tuple[int, int]) -> None:
+        """Blit the resolved colour to the widget, with optional FXAA and downsampling."""
+        import moderngl
+
+        if self.targets.resolved_texture is None:
+            return
+        self._ctx.disable(moderngl.DEPTH_TEST)
+        self.targets.resolved_texture.use(0)
+        _set(
+            self._resolve_prog,
+            color=0,
+            texel=(1.0 / size[0], 1.0 / size[1]),
+            fxaa=1 if config.aa.mode in ("fxaa", "msaa+fxaa") else 0,
+        )
+        self._screen_quad(self._resolve_prog).render(mode=5)
+        self._ctx.enable(moderngl.DEPTH_TEST)
+
+    def _flags_for(self, node_ids: list[str]) -> Any:
+        """A 1-pixel-per-ID lookup texture marking membership of a set.
+
+        Uploading a flag row is what lets an arbitrary multi-object selection be outlined
+        in a single full-screen pass instead of one pass per object, which matters because
+        each pass costs ``(2r+1)^2`` texture fetches per pixel (section 2.2).
+        """
+        count = max(len(self._id_order), 1)
+        if self._flag_texture is None or self._flag_texture.width != count:
+            if self._flag_texture is not None:
+                self._flag_texture.release()
+            self._flag_texture = self._ctx.texture((count, 1), 1, dtype="f4")
+            self._flag_texture.filter = (0x2600, 0x2600)  # GL_NEAREST
+        flags = np.zeros(count, dtype=np.float32)
+        for node_id in node_ids:
+            if node_id in self._id_order:
+                flags[self._id_order.index(node_id)] = 1.0
+        self._flag_texture.write(flags.tobytes())
+        return self._flag_texture
+
+    def _draw_outlines(self, config: Any, size: tuple[int, int]) -> None:
+        """Screen-space contour, selection and hover outlines from the IDs (section 2.1)."""
+        import moderngl
+
+        if self.targets.id_texture is None:
+            return
+        styled = config.selection.outline_style in ("outline", "outline+rim")
+        selected = [i for i in self._selection if i in self._id_order]
+
+        # Passes in draw order, each (node ids, colour, silhouette). Contour lines go
+        # first because they surround everything, so selection and hover draw over them.
+        passes: list[tuple[list[str], str, bool]] = []
+        if config.shading.silhouette:
+            passes.append(([], "#101214", True))
+        if styled and self.hovered_id and not self.is_selected(self.hovered_id):
+            passes.append(([self.hovered_id], config.selection.hover_color, False))
+        if styled and selected:
+            colour = (
+                config.selection.selected_hovered_color
+                if self.hovered_id in selected
+                else config.selection.selection_color
+            )
+            passes.append((selected, colour, False))
+        if not passes:
+            return
+
+        self._ctx.disable(moderngl.DEPTH_TEST)
+        self.targets.id_texture.use(0)
+        _set(
+            self._outline_prog,
+            ids=0,
+            flags=1,
+            radius=max(1, int(config.selection.outline_width)),
+            show_occluded=0 if config.selection.show_occluded_outline == "off" else 1,
+            occluded_opacity=float(config.selection.occluded_opacity),
+        )
+        for node_ids, colour, silhouette in passes:
+            _set(self._outline_prog, silhouette=1 if silhouette else 0, color=_rgb(colour))
+            if silhouette:
+                # Every object is "in the set", so the boundary found is the union
+                # silhouette; the target and flag texture are unused but must still be
+                # bound to something valid.
+                self._flags_for([]).use(1)
+                _set(self._outline_prog, flag_count=0, target=-1.0)
+            elif len(node_ids) == 1:
+                self._flags_for([]).use(1)
+                _set(
+                    self._outline_prog,
+                    flag_count=0,
+                    target=float(self._id_order.index(node_ids[0])),
+                )
+            else:
+                self._flags_for(node_ids).use(1)
+                _set(self._outline_prog, flag_count=len(self._id_order), target=-1.0)
+            self._screen_quad(self._outline_prog).render(mode=5)
+        self._ctx.enable(moderngl.DEPTH_TEST)
+        _ = size
+
+    def _draw_beam_helpers(self, config: Any, vp: NDArray[np.float32]) -> None:
+        """Central ray and collimated field outline (section 1.5)."""
+        import moderngl
+
+        source = self.scene.source_node
+        detector = self.scene.detector_node
+        if source is None or detector is None:
+            return
+        data: list[float] = []
+        origin = source.transform.translation
+        if config.helpers.show_central_ray:
+            data += [*origin, 0.95, 0.80, 0.30,
+                     *detector.transform.translation, 0.95, 0.80, 0.30]
+        cone = config.helpers.show_beam_cone or config.helpers.show_detector_frustum
+        if cone or config.helpers.show_field_outline:
+            lo, hi = detector.bounds_local()
+            basis = detector.transform.matrix()[:3, :3]
+            centre = detector.transform.translation
+            corners = [
+                centre + basis @ np.array([x, y, 0.0])
+                for x, y in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]))
+            ]
+            for index, corner in enumerate(corners):
+                # The cone is the four rays from the focal spot; the field outline is the
+                # rectangle they land on. They are separate toggles because the outline is
+                # the one you want while framing and the cone is the one that clutters.
+                if cone:
+                    data += [*origin, 0.45, 0.70, 0.80, *corner, 0.45, 0.70, 0.80]
+                if config.helpers.show_field_outline:
+                    nxt = corners[(index + 1) % 4]
+                    data += [*corner, 0.45, 0.70, 0.80, *nxt, 0.45, 0.70, 0.80]
+        if not data:
+            return
+        arr = np.asarray(data, dtype=np.float32).ravel()
+        vbo = self._ctx.buffer(arr.tobytes())
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
+        _write(self._flat, "mvp", vp.T.tobytes())
+        _set(self._flat, alpha=0.75)
+        vao.render(moderngl.LINES)
+        vbo.release()
 
     def _draw_mesh(self, node: MeshNode, vp: NDArray[np.float32], edge_pass: bool = False) -> None:
         """Draw one mesh with the preview shader."""
         import moderngl
 
-        vao = self._mesh_buffers(node)
+        config = self.config
+        vao, _id_vao = self._mesh_buffers(node)
         model = node.transform.matrix().astype(np.float32)
         mvp = (vp @ model).astype(np.float32)
 
         material = self.scene.materials[node.material_index]
-        colour = (
-            np.array([0.6, 0.6, 0.6], dtype=np.float32)
-            if edge_pass
-            else np.array(material.color, dtype=np.float32)
-        )
+        colour = np.array(material.color, dtype=np.float32)
 
         highlight = 0
         if node.node_id == self._drop_target_id:
             highlight = 2
-        elif node.node_id == self.selected_id:
+        elif self.is_selected(node.node_id):
             highlight = 1
 
-        self._prog["u_mvp"].write(mvp.T.tobytes())
-        self._prog["u_model"].write(model.T.tobytes())
-        self._prog["u_color"].value = tuple(float(c) for c in colour)
-        self._prog["u_eye"].value = tuple(float(c) for c in self.camera.eye)
-        self._prog["u_alpha"].value = 1.0
-        self._prog["u_selected"].value = 0 if edge_pass else highlight
+        rigs = {"headlight": 0, "three_point": 1, "studio": 2}
+        mode = config.shading.mode
+        _write(self._prog, "mvp", mvp.T.tobytes())
+        _write(self._prog, "model", model.T.tobytes())
+        _set(
+            self._prog,
+            color=tuple(float(c) for c in colour),
+            eye=tuple(float(c) for c in self.camera.eye),
+            alpha=1.0,
+            selected=highlight,
+            edged=1 if mode == "edged_faces" else 0,
+            flat=1 if mode == "flat" else 0,
+            matcap=1 if mode == "matcap" else 0,
+            ambient=float(config.shading.ambient),
+            two_sided=1 if config.shading.two_sided else 0,
+            light_rig=rigs.get(config.shading.light_rig, 0),
+            srgb=1 if config.color.srgb_output else 0,
+            selection_color=_rgb(config.selection.selection_color),
+        )
         vao.render(moderngl.TRIANGLES)
+        _ = edge_pass
 
     def _draw_volume_box(self, node: VolumeNode, vp: NDArray[np.float32]) -> None:
         """Volumes are shown as a wireframe bounding box in the preview."""
         lo, hi = node.bounds_local()
         self._draw_box(lo, hi, node.transform.matrix(), vp, (0.35, 0.6, 0.85),
-                       selected=node.node_id == self.selected_id)
+                       selected=self.is_selected(node.node_id))
 
     def _draw_gadget(self, node: Any, vp: NDArray[np.float32]) -> None:
         """Source and detector are drawn as simple wire gadgets."""
         lo, hi = node.bounds_local()
         colour = (0.95, 0.8, 0.3) if isinstance(node, SourceNode) else (0.5, 0.85, 0.9)
         self._draw_box(lo, hi, node.transform.matrix(), vp, colour,
-                       selected=node.node_id == self.selected_id)
+                       selected=self.is_selected(node.node_id))
 
     def _draw_box(
         self,
@@ -640,8 +1413,8 @@ class GLViewport(QOpenGLWidget):
         vao = self._ctx.vertex_array(
             self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
         )
-        self._flat["u_mvp"].write(vp.T.tobytes())
-        self._flat["u_alpha"].value = 1.0
+        _write(self._flat, "mvp", vp.T.tobytes())
+        _set(self._flat, alpha=1.0)
         vao.render(moderngl.LINES)
         vbo.release()
 
@@ -652,36 +1425,61 @@ class GLViewport(QOpenGLWidget):
         rotating about a pivot placed on the beam isocenter spins anatomy in place instead
         of sweeping it across the detector.
 
-        Scale is the exception and acts on the object's own frame. Scaling about a rotated
-        pivot is precisely the ``S . R`` ordering that produces shear, which no TRS
-        decomposition can hold; section 7.2 requires that be decided rather than left
-        ambiguous, and this is the decision.
+        Scale is a half-exception: it holds the pivot's *position* fixed but scales along
+        the object's own axes. Scaling along a rotated pivot's axes is precisely the
+        ``S . R`` ordering that produces shear, which no TRS decomposition can hold;
+        section 7.2 requires that be decided rather than left ambiguous, and this is the
+        decision. See :func:`~xraysim.core.pivot.scale_frame`.
         """
         if self.gizmo.mode.value == "scale":
-            return node.transform
+            return scale_frame(node)
         if self.pivot_mode is PivotMode.AFFECT_OBJECT:
             return rigid_part(node.transform)
         return pivot_world(node)
+
+    def selection_gizmo_frame(self) -> Any:
+        """The frame the gizmo actually sits in, for one node or many.
+
+        A multi-object selection gets one gizmo at the mean of the selected pivots,
+        oriented by the active node. Moving or rotating it applies a single rigid motion
+        of world space to every member, so the selection keeps its internal arrangement
+        -- which is the behaviour that makes it useful for posing a rig of source,
+        phantom and detector together.
+
+        With one node this returns exactly what :meth:`gizmo_frame` returns, so the
+        single-selection path is unchanged rather than merely equivalent.
+        """
+        nodes = self.selected_nodes()
+        if not nodes:
+            return None
+        if len(nodes) == 1:
+            return self.gizmo_frame(nodes[0])
+        return selection_frame(nodes, self.gizmo_frame(nodes[-1]))
 
     def _draw_gizmo(self, vp: NDArray[np.float32]) -> None:
         """Draw the transform gizmo on top of the scene (section 10.3)."""
         import moderngl
 
-        node = self.scene.get(self.selected_id or "")
-        if node is None or not self.gizmo.visible:
+        frame = self.selection_gizmo_frame()
+        if frame is None or not self.gizmo.visible:
             return
         self._draw_pivots(vp)
-        self.gizmo.configure(
-            self.gizmo_frame(node), self.camera, self.width(), self.height()
-        )
+        selection = self.config.selection
+        self.gizmo.axis_length_px = float(selection.gizmo_size_px)
+        # Recomputed every frame, including mid-drag, so the gizmo tracks what it is
+        # moving. The selection centre is invariant under rotation about itself and moves
+        # with a translation, so a multi-object gizmo tracks its selection the same way a
+        # single-object one tracks its node.
+        self.gizmo.configure(frame, self.camera, self.width(), self.height())
         geometry = self.gizmo.geometry()
 
+        opacity = float(selection.gizmo_opacity)
         self._ctx.disable(moderngl.DEPTH_TEST)
-        self._flat["u_mvp"].write(vp.T.tobytes())
+        _write(self._flat, "mvp", vp.T.tobytes())
         for data, mode, alpha in (
-            (geometry.overlay, moderngl.TRIANGLES, GIZMO_OVERLAY_ALPHA),
-            (geometry.triangles, moderngl.TRIANGLES, 1.0),
-            (geometry.lines, moderngl.LINES, 1.0),
+            (geometry.overlay, moderngl.TRIANGLES, GIZMO_OVERLAY_ALPHA * opacity),
+            (geometry.triangles, moderngl.TRIANGLES, opacity),
+            (geometry.lines, moderngl.LINES, opacity),
         ):
             if data.size == 0:
                 continue
@@ -689,7 +1487,7 @@ class GLViewport(QOpenGLWidget):
             vao = self._ctx.vertex_array(
                 self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
             )
-            self._flat["u_alpha"].value = alpha
+            _set(self._flat, alpha=alpha)
             vao.render(mode)
             vbo.release()
         self._ctx.enable(moderngl.DEPTH_TEST)
@@ -703,19 +1501,18 @@ class GLViewport(QOpenGLWidget):
         """
         import moderngl
 
-        from xraysim.core.settings import settings
-
-        store = settings()
-        policy = str(store.get("viewport.helpers.show_pivots"))
+        helpers = self.config.helpers
+        policy = str(helpers.show_pivots)
         if policy == "never" and self.pivot_mode is PivotMode.NORMAL:
             return
-        size_px = float(store.get("viewport.helpers.pivot_size_px"))
+        size_px = float(helpers.pivot_size_px)
 
         nodes = (
             list(self.scene)
             if policy == "always"
-            else [n for n in self.scene if n.node_id == self.selected_id]
+            else [n for n in self.scene if self.is_selected(n.node_id)]
         )
+        labels: list[tuple[NDArray[np.float64], str]] = []
         data: list[float] = []
         for node in nodes:
             if not node.visible:
@@ -725,6 +1522,8 @@ class GLViewport(QOpenGLWidget):
             basis = frame.matrix()[:3, :3]
             origin = frame.translation
             active = self.pivot_mode is not PivotMode.NORMAL
+            if helpers.pivot_labels:
+                labels.append((origin, node.name))
             for axis in range(3):
                 rgb = [0.35, 0.35, 0.35]
                 rgb[axis] = 1.0 if active else 0.8
@@ -736,14 +1535,76 @@ class GLViewport(QOpenGLWidget):
                         continue
                     tick = basis[:, other] * scale * 0.18
                     data += [*(tip - tick), *rgb, *(tip + tick), *rgb]
+        self._pivot_labels = labels
         if not data:
             return
         arr = np.asarray(data, dtype=np.float32).ravel()
         vbo = self._ctx.buffer(arr.tobytes())
         vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
         self._ctx.disable(moderngl.DEPTH_TEST)
-        self._flat["u_mvp"].write(vp.T.tobytes())
-        self._flat["u_alpha"].value = 1.0
+        _write(self._flat, "mvp", vp.T.tobytes())
+        _set(self._flat, alpha=1.0)
+        vao.render(moderngl.LINES)
+        self._ctx.enable(moderngl.DEPTH_TEST)
+        vbo.release()
+
+    def _draw_world_axes(self, vp: NDArray[np.float32]) -> None:
+        """A tripod at the world origin, sized in world mm rather than pixels.
+
+        Distinct from the ViewCube, which shows *orientation* in a fixed corner. This one
+        shows *where the origin is*, which is the thing that matters when a phantom has
+        been imported at an offset and nothing is where it should be.
+        """
+        import moderngl
+
+        extent = max(float(self.camera.distance) * 0.15, 1.0)
+        data: list[float] = []
+        for axis, rgb in enumerate(((0.85, 0.3, 0.3), (0.3, 0.8, 0.3), (0.35, 0.55, 0.95))):
+            tip = [0.0, 0.0, 0.0]
+            tip[axis] = extent
+            data += [0.0, 0.0, 0.0, *rgb, *tip, *rgb]
+        arr = np.asarray(data, dtype=np.float32).ravel()
+        vbo = self._ctx.buffer(arr.tobytes())
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
+        _write(self._flat, "mvp", vp.T.tobytes())
+        _set(self._flat, alpha=0.9)
+        vao.render(moderngl.LINES)
+        vbo.release()
+
+    def _draw_safe_frame(self, aspect: float) -> None:
+        """Outline the region the detector actually covers (section 1.5).
+
+        Framing a projection in the 3D viewport and then finding that a third of the
+        anatomy fell outside the panel is a slow way to discover the detector's aspect
+        ratio. The frame shows it directly.
+        """
+        import moderngl
+
+        detector = self.scene.detector_node
+        if detector is None or detector.detector is None:
+            return
+        size = detector.detector.size_mm
+        if size[1] <= 0:
+            return
+        panel_aspect = float(size[0]) / float(size[1])
+        if panel_aspect >= aspect:
+            half_x, half_y = 0.94, 0.94 * aspect / panel_aspect
+        else:
+            half_x, half_y = 0.94 * panel_aspect / aspect, 0.94
+        corners = [
+            (-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y)
+        ]
+        rgb = (0.85, 0.75, 0.35)
+        data: list[float] = []
+        for index, (x, y) in enumerate(corners):
+            nx, ny = corners[(index + 1) % 4]
+            data += [x, y, 0.0, *rgb, nx, ny, 0.0, *rgb]
+        arr = np.asarray(data, dtype=np.float32).ravel()
+        vbo = self._ctx.buffer(arr.tobytes())
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
+        self._ctx.disable(moderngl.DEPTH_TEST)
+        _write(self._flat, "mvp", np.eye(4, dtype=np.float32).tobytes())
+        _set(self._flat, alpha=0.8)
         vao.render(moderngl.LINES)
         self._ctx.enable(moderngl.DEPTH_TEST)
         vbo.release()
@@ -772,11 +1633,58 @@ class GLViewport(QOpenGLWidget):
             self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
         )
         self._ctx.disable(moderngl.DEPTH_TEST)
-        self._flat["u_mvp"].write(np.eye(4, dtype=np.float32).tobytes())
-        self._flat["u_alpha"].value = 1.0
+        _write(self._flat, "mvp", np.eye(4, dtype=np.float32).tobytes())
+        _set(self._flat, alpha=1.0)
         vao.render(moderngl.LINES)
         self._ctx.enable(moderngl.DEPTH_TEST)
         vbo.release()
+
+    # ------------------------------------------------------------------ hover
+    def _sample_hover(self, size: tuple[int, int], ratio: float, scale: float) -> None:
+        """Read the hovered object ID, inside the frame that just produced it.
+
+        Sampling here rather than from ``mouseMoveEvent`` is the whole trick: the ID pass
+        has just been submitted, so reading one pixel costs no *additional* pipeline
+        flush. A synchronous read on every mouse move would stall the pipeline and drop
+        the frame rate hard (section 2.2).
+        """
+        request = self._hover_request
+        self._hover_request = None
+        if request is None or not self.config.selection.hover_enabled:
+            return
+        x = int(request.x() * ratio * scale)
+        # The ID framebuffer's origin is bottom-left; the widget's is top-left.
+        y = size[1] - 1 - int(request.y() * ratio * scale)
+        index = self.targets.read_id(x, y)
+        node_id = (
+            self._id_order[index] if 0 <= index < len(self._id_order) else None
+        )
+        if node_id == self.hovered_id:
+            self._hover_pending = None
+            return
+        self._hover_pending = node_id
+        if node_id is None:
+            # Leaving is immediate; only *entering* is debounced, so a cursor sweep across
+            # a crowded scene does not strobe (section 2.2).
+            self._commit_hover()
+        else:
+            self._hover_timer.start(int(self.config.selection.hover_debounce_ms))
+
+    def _commit_hover(self) -> None:
+        """Apply the debounced hover change."""
+        if self._hover_pending == self.hovered_id:
+            return
+        self.hovered_id = self._hover_pending
+        self.hoverChanged.emit(self.hovered_id or "")
+        self.update()
+
+    def set_hovered(self, node_id: str | None) -> None:
+        """Highlight a node from outside -- the Scene Explorer's half of section 2.4."""
+        if node_id == self.hovered_id:
+            return
+        self._hover_timer.stop()
+        self.hovered_id = node_id or None
+        self.update()
 
     @property
     def gl_available(self) -> bool:
@@ -820,16 +1728,39 @@ class GLViewport(QOpenGLWidget):
             return 1.0, widget_aspect / image_aspect
         return image_aspect / widget_aspect, 1.0
 
+    @staticmethod
+    def tone_map(image: NDArray[np.float64], tone: str) -> NDArray[np.float32]:
+        """Greyscale mapping for the ActiveShade radiograph (``viewport.color.xray_tone``).
+
+        Deliberately separate from the sRGB path used for shaded geometry. Applying a
+        display gamma to a radiograph silently changes its greyscale rendition, which is
+        the one thing a radiograph is for (section 1.5).
+
+        * ``linear`` -- full range, min to max. Faithful, and easily flattened to nothing
+          by a single saturated pixel behind a metal implant.
+        * ``log`` -- log of transmission, the classical film response. Compresses the
+          bright unattenuated field and opens up the dense anatomy.
+        * ``window_level`` -- an automatic window from robust percentiles, so one bright
+          or one dark outlier cannot set the range. The default, for that reason.
+        """
+        img = np.asarray(image, dtype=np.float64)
+        if img.size == 0:
+            return img.astype(np.float32)
+        if tone == "log":
+            # Transmission is positive but can underflow to zero behind dense metal.
+            img = np.log1p(np.maximum(img, 0.0) / max(float(np.median(img)), 1e-9))
+        sample = img[::4, ::4] if img.size > 65536 else img
+        if tone == "window_level":
+            lo, hi = (float(v) for v in np.percentile(sample, [0.5, 99.5]))
+        else:
+            lo, hi = float(sample.min()), float(sample.max())
+        return np.clip((img - lo) / max(hi - lo, 1e-12), 0.0, 1.0).astype(np.float32)
+
     def _draw_xray(self) -> None:
         """Blit the X-ray render as an aspect-correct textured quad."""
         if self._xray_image is None or self._ctx is None:
             return
-        img = self._xray_image
-        # Percentile rather than min/max: one saturated pixel must not flatten the whole
-        # preview, which is exactly what happens on a scene with a small metal object.
-        sample = img[::4, ::4] if img.size > 65536 else img
-        lo, hi = (float(v) for v in np.percentile(sample, [0.5, 99.5]))
-        normalised = np.clip((img - lo) / max(hi - lo, 1e-12), 0.0, 1.0).astype(np.float32)
+        normalised = self.tone_map(self._xray_image, self.config.color.xray_tone)
         h, w = normalised.shape
 
         if self._image_texture is None or self._image_texture.size != (w, h):
@@ -839,9 +1770,12 @@ class GLViewport(QOpenGLWidget):
             self._image_texture.filter = (0x2601, 0x2601)  # GL_LINEAR
         self._image_texture.write(np.ascontiguousarray(normalised).tobytes())
         self._image_texture.use(0)
-        self._image_prog["u_image"].value = 0
-        self._image_prog["u_scale"].value = self._xray_fit(normalised.shape)
-        self._image_prog["u_invert"].value = 1 if self.xray_invert else 0
+        _set(
+            self._image_prog,
+            image=0,
+            scale=self._xray_fit(normalised.shape),
+            invert=1 if self.xray_invert else 0,
+        )
         self._image_vao.render(mode=5)  # GL_TRIANGLE_STRIP
 
     def _xray_pixel(self, pos: QtCore.QPointF) -> tuple[int, int] | None:
@@ -879,13 +1813,18 @@ class GLViewport(QOpenGLWidget):
         Resolved once on press and remembered for the whole drag: deriving it afresh on
         every move event means letting go of Alt halfway through an orbit silently turns
         it into a pan.
+
+        Ctrl + Alt + LMB is *not* a navigation gesture. It used to be a second binding for
+        zoom, which the wheel and Ctrl + Alt + MMB both already cover; it is now the
+        region-deselect drag. Alt + LMB stays orbit because that alias exists for hardware
+        with no usable middle button, so a region deselect could not have it.
         """
         if button is QtCore.Qt.MouseButton.MiddleButton:
             if alt and ctrl:
                 return "zoom"
             return "orbit" if alt else "pan"
-        if button is QtCore.Qt.MouseButton.LeftButton and alt:
-            return "zoom" if ctrl else "orbit"
+        if button is QtCore.Qt.MouseButton.LeftButton and alt and not ctrl:
+            return "orbit"
         return None
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -901,30 +1840,58 @@ class GLViewport(QOpenGLWidget):
 
         navigation = self._navigation_action(event.button(), alt, ctrl)
         if navigation is not None:
+            if navigation == "orbit":
+                self._orbit_focus(event.position())
             self._navigation = navigation
+            self._navigation_origin = QtCore.QPointF(event.position())
+            # Alt + LMB is orbit *and* "remove from selection". Which one it was is not
+            # known until the button comes back up, so the click intent is remembered and
+            # resolved on release against CLICK_SLOP_PX.
+            self._navigation_click = (
+                self._selection_mode(alt, ctrl)
+                if event.button() is QtCore.Qt.MouseButton.LeftButton and alt and not ctrl
+                else None
+            )
             return
 
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             node = self.scene.get(self.selected_id or "")
-            if node is not None and self.gizmo.visible:
+            frame = self.selection_gizmo_frame()
+            if node is not None and frame is not None and self.gizmo.visible:
                 handle = self.gizmo.pick(self._pixel(event.position()))
                 if handle is not None and self.gizmo.begin_drag(
-                    handle, self._pixel(event.position()), self.gizmo_frame(node)
+                    handle, self._pixel(event.position()), frame
                 ):
-                    # Both halves of the node's state are remembered: a pivot-mode drag
-                    # rewrites the offset rather than the transform, and cancelling has to
-                    # restore whichever one moved.
-                    self._drag_start_transform = node.transform.copy()
-                    self._drag_start_offset = node.pivot_offset.copy()
+                    # Both halves of every selected node's state are remembered: a
+                    # pivot-mode drag rewrites the offset rather than the transform, and
+                    # cancelling has to restore whichever one moved.
+                    self._drag_start_frame = frame.copy()
+                    self._drag_start_states = {
+                        n.node_id: _NodeState(n.transform.copy(), n.pivot_offset.copy())
+                        for n in self.selected_nodes()
+                    }
+                    count = len(self._drag_start_states)
                     self.statusMessage.emit(
                         f"{self.gizmo_mode.capitalize()} {handle.label}"
+                        + (f" [{count} objects]" if count > 1 else "")
                         + (f" [{self.pivot_mode.label}]" if self.pivot_mode
                            is not PivotMode.NORMAL else "")
                     )
                     self.update()
                     return
             if not self.lock_selection:
-                self._select(self._pick_next_id(event.position()))
+                mode = self._selection_mode(alt, ctrl)
+                self._marquee_origin = QtCore.QPointF(event.position())
+                self._marquee_mode = mode
+                self._marquee_before = list(self._selection)
+                # Cycling through overlapping hits is a repeated-click gesture and would
+                # fight with "add the next object I click"; only a plain click cycles.
+                picked = (
+                    self._pick_next_id(event.position())
+                    if mode == "replace"
+                    else self._pick_id(event.position())
+                )
+                self._select(picked, mode)
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -935,18 +1902,30 @@ class GLViewport(QOpenGLWidget):
         self._last_pos = pos
 
         if self._navigation is not None:
+            camera = self.config.camera
             if self._navigation == "zoom":
-                self.camera.dolly(dy * 4.0)
+                self.camera.dolly(dy * 4.0 * float(camera.zoom_sensitivity))
             elif self._navigation == "orbit":
-                self.camera.orbit(dx, dy)
+                self.camera.orbit(
+                    -dx if camera.invert_orbit_x else dx,
+                    -dy if camera.invert_orbit_y else dy,
+                    speed=0.006 * float(camera.orbit_sensitivity),
+                )
             else:
-                self.camera.pan(dx, dy, self.height())
+                pan = float(camera.pan_sensitivity)
+                self.camera.pan(dx * pan, dy * pan, self.height())
             self.cameraChanged.emit()
             self.update()
             return
 
         if self.gizmo.dragging:
             self._apply_gizmo_drag(pos)
+            return
+
+        if self._marquee_origin is not None and (
+            event.buttons() & QtCore.Qt.MouseButton.LeftButton
+        ):
+            self._update_marquee(pos)
             return
 
         idle = event.buttons() == QtCore.Qt.MouseButton.NoButton
@@ -961,20 +1940,44 @@ class GLViewport(QOpenGLWidget):
             )
             self.update()
 
+        # Re-pick only when the cursor has actually moved, and at most once per frame:
+        # paintGL consumes the request (section 2.2).
+        if idle and abs(dx) + abs(dy) >= 2.0:
+            self._hover_request = QtCore.QPointF(pos)
+            self.update()
+
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
         """Finish navigation, or commit a gizmo drag as one command (section 10.4)."""
         if self._navigation is not None:
+            pending = self._navigation_click
+            origin = self._navigation_origin
             self._navigation = None
+            self._navigation_click = None
+            self._navigation_origin = None
+            travelled = (
+                (event.position() - origin).manhattanLength()
+                if origin is not None
+                else 0.0
+            )
+            if (
+                pending is not None
+                and travelled <= CLICK_SLOP_PX
+                and not self.lock_selection
+            ):
+                self._select(self._pick_id(event.position()), pending)
             return
         if self.gizmo.dragging:
             self._finish_gizmo_drag()
+            return
+        if self._marquee_origin is not None:
+            self._finish_marquee()
             return
         super().mouseReleaseEvent(event)
 
     def _apply_gizmo_drag(self, pos: QtCore.QPointF) -> None:
         """Solve and apply the in-progress drag, previewing it in the scene."""
-        node = self.scene.get(self.selected_id or "")
-        if node is None:
+        active = self.scene.get(self.selected_id or "")
+        if active is None:
             return
         frame = self.gizmo.drag(
             self._pixel(pos),
@@ -983,37 +1986,65 @@ class GLViewport(QOpenGLWidget):
         )
         if frame is None:
             return
-        self._apply_frame(node, frame)
-        self.transformChanging.emit(node.node_id)
+        for node_id, (transform, offset) in self._solve_drag(frame).items():
+            node = self.scene.get(node_id)
+            if node is None:
+                continue
+            node.transform = transform
+            node.pivot_offset = offset
+        self.transformChanging.emit(active.node_id)
         self.update()
 
-    def _apply_frame(self, node: Node, frame: Any) -> None:
-        """Turn the gizmo's new frame into the node state the current pivot mode implies.
+    def _solve_drag(self, frame: Any) -> dict[str, tuple[Any, Any]]:
+        """The new ``(transform, pivot_offset)`` for every node the drag moves.
 
-        The gizmo is handed whichever frame :meth:`gizmo_frame` chose and hands back that
-        frame moved. Converting once, here, is what keeps the three pivot modes from
-        turning into three parallel drag implementations.
+        The gizmo is handed whichever frame :meth:`selection_gizmo_frame` chose and hands
+        back that frame moved; the difference is one rigid motion of world space, applied
+        to each member. Solving against the state captured at *press* time rather than
+        accumulating frame-to-frame deltas is what keeps a long drag from drifting.
         """
+        states = self._drag_start_states
+        if not states:
+            return {}
+
         if self.gizmo.mode.value == "scale":
-            node.transform = frame
-            return
+            return self._solve_scale_drag(frame)
 
-        start_transform = self._drag_start_transform or node.transform
-        start_offset = self._drag_start_offset or node.pivot_offset
-        start_node = _NodeState(start_transform, start_offset)
+        start = self._drag_start_frame
+        if start is None:
+            return {}
+        delta = world_delta(start, frame)
+        return {
+            node_id: apply_world_delta(state, delta, self.pivot_mode)
+            for node_id, state in states.items()
+        }
 
-        if self.pivot_mode is PivotMode.AFFECT_OBJECT:
-            delta = compose_rigid(invert_rigid(rigid_part(start_transform)), rigid_part(frame))
-            node.transform, node.pivot_offset = offset_about_pivot(start_node, delta)
-            return
+    def _solve_scale_drag(self, frame: Any) -> dict[str, tuple[Any, Any]]:
+        """Scale each selected object about its own pivot, by the ratio the gizmo reports.
 
-        start_pivot = pivot_world(start_node)
-        delta = compose_rigid(invert_rigid(start_pivot), rigid_part(frame))
-        if self.pivot_mode is PivotMode.AFFECT_PIVOT:
-            node.pivot_offset = move_pivot(start_node, delta)
-            node.transform = start_transform.copy()
-        else:
-            node.transform = transform_about_pivot(start_node, delta)
+        The ratio is read against the frame the gizmo *started* from, not against any
+        node's own scale. Those are the same thing for a single selection and are not for
+        a multi-object one, whose gizmo starts from a synthetic frame at the selection
+        centre with unit scale -- taking the ratio from a node there would both mis-scale
+        it and teleport it to the centre.
+
+        Section 7.2 already forbids scaling along a rotated pivot's axes: that ordering
+        produces unrepresentable shear. The same reasoning rules out scaling a selection
+        about one common centre, which would shear any member rotated relative to the
+        others. Each member scales about its own pivot instead, so the arrangement is
+        preserved rather than silently distorted.
+        """
+        start = self._drag_start_frame
+        if start is None:
+            return {}
+        base = np.asarray(start.scale, dtype=np.float64)
+        ratio = np.asarray(frame.scale, dtype=np.float64) / np.where(
+            np.abs(base) < 1e-12, 1.0, base
+        )
+        return {
+            node_id: scale_about_pivot(state, ratio)
+            for node_id, state in self._drag_start_states.items()
+        }
 
     def _finish_gizmo_drag(self) -> None:
         """Hand the result to the command stack and restore the pre-drag state."""
@@ -1021,49 +2052,172 @@ class GLViewport(QOpenGLWidget):
         start = self.gizmo.cancel_drag()
         self.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.ArrowCursor))
         if node is None or start is None:
+            self._restore_drag_start()
             self._clear_drag_state()
             self.update()
             return
 
-        # The widget never mutates the scene permanently: it restores the original state
-        # and hands the new one to the command stack.
-        final_transform = node.transform.copy()
-        final_offset = node.pivot_offset.copy()
-        node.transform = (self._drag_start_transform or final_transform).copy()
-        node.pivot_offset = (self._drag_start_offset or final_offset).copy()
+        # The widget never mutates the scene permanently: it captures the result, restores
+        # the original state and hands the new one to the command stack.
+        final: list[tuple[str, Any, Any]] = []
+        for node_id in self._drag_start_states:
+            moved = self.scene.get(node_id)
+            if moved is not None:
+                final.append(
+                    (node_id, moved.transform.copy(), moved.pivot_offset.copy())
+                )
+        self._restore_drag_start()
 
-        if self.pivot_mode is PivotMode.AFFECT_PIVOT and self.gizmo.mode.value != "scale":
-            node.pivot_offset = final_offset
-            pivot = pivot_world(node)
-            node.pivot_offset = (self._drag_start_offset or final_offset).copy()
-            self.pivotDragFinished.emit(node.node_id, pivot)
-        elif self.pivot_mode is PivotMode.AFFECT_OBJECT and self.gizmo.mode.value != "scale":
-            self.objectDragFinished.emit(node.node_id, final_transform, final_offset)
-        else:
-            self.transformDragFinished.emit(node.node_id, final_transform)
+        pivot_drag = self.gizmo.mode.value != "scale" and self.pivot_mode in (
+            PivotMode.AFFECT_PIVOT,
+            PivotMode.AFFECT_OBJECT,
+        )
+        if len(final) > 1:
+            # One signal, one command group, one undo entry (section 0, rule 3).
+            self.selectionDragFinished.emit(final)
+        elif final:
+            node_id, transform, offset = final[0]
+            start = self._drag_start_states.get(node_id)
+            # A scale about an off-origin pivot rewrites the offset too, so a plain
+            # TransformCommand would drop half the result on undo.
+            offset_changed = start is not None and not np.allclose(
+                offset.matrix(), start.pivot_offset.matrix(), atol=1e-12
+            )
+            if self.pivot_mode is PivotMode.AFFECT_PIVOT and self.gizmo.mode.value != "scale":
+                self.pivotDragFinished.emit(
+                    node_id, self._pivot_from(node_id, transform, offset)
+                )
+            elif pivot_drag or offset_changed:
+                self.objectDragFinished.emit(node_id, transform, offset)
+            else:
+                self.transformDragFinished.emit(node_id, transform)
         self._clear_drag_state()
         self.update()
 
+    def _pivot_from(self, node_id: str, transform: Any, offset: Any) -> Any:
+        """The world pivot frame implied by a ``(transform, offset)`` pair."""
+        return pivot_world(_NodeState(transform, offset))
+
+    def _restore_drag_start(self) -> None:
+        """Put every node the drag touched back where it was before it started."""
+        for node_id, state in self._drag_start_states.items():
+            node = self.scene.get(node_id)
+            if node is not None:
+                node.transform = state.transform.copy()
+                node.pivot_offset = state.pivot_offset.copy()
+
     def _cancel_gizmo_drag(self) -> None:
-        """Right-click during a drag: put the object back where it started."""
+        """Right-click during a drag: put the objects back where they started."""
         node = self.scene.get(self.selected_id or "")
         start = self.gizmo.cancel_drag()
-        if node is not None and start is not None:
-            node.transform = (self._drag_start_transform or node.transform).copy()
-            node.pivot_offset = (self._drag_start_offset or node.pivot_offset).copy()
-            self.transformChanging.emit(node.node_id)
+        if start is not None:
+            self._restore_drag_start()
+            if node is not None:
+                self.transformChanging.emit(node.node_id)
         self._clear_drag_state()
         self.statusMessage.emit("Transform cancelled")
         self.update()
 
     def _clear_drag_state(self) -> None:
         """Forget the pre-drag snapshot."""
-        self._drag_start_transform = None
-        self._drag_start_offset = None
+        self._drag_start_frame = None
+        self._drag_start_states = {}
+
+    # ------------------------------------------------------------------ marquee
+    def _update_marquee(self, pos: QtCore.QPointF) -> None:
+        """Show or resize the rubber band once the drag passes the click threshold."""
+        origin = self._marquee_origin
+        if origin is None:
+            return
+        if not self._marquee_active and (pos - origin).manhattanLength() <= CLICK_SLOP_PX:
+            return
+        self._marquee_active = True
+        self._rubber_band.setGeometry(QtCore.QRectF(origin, pos).normalized().toRect())
+        self._rubber_band.show()
+
+    def _finish_marquee(self) -> None:
+        """Apply the region selection, or fall through if it was only a click."""
+        was_active = self._marquee_active
+        rect = self._rubber_band.geometry()
+        self._rubber_band.hide()
+        self._marquee_origin = None
+        self._marquee_active = False
+        if not was_active or self.lock_selection:
+            return
+
+        hits = self.nodes_in_rect(rect)
+        selection = list(self._marquee_before)
+        if self._marquee_mode == "replace":
+            selection = hits
+        elif self._marquee_mode == "remove":
+            selection = [i for i in selection if i not in set(hits)]
+        else:  # toggle: a region add, since toggling a whole region is unpredictable
+            selection = selection + [i for i in hits if i not in set(selection)]
+        self.set_selection(selection)
+        self.statusMessage.emit(
+            f"Region select: {len(hits)} object(s)"
+            if hits
+            else "Region select: nothing in the region"
+        )
+
+    def cancel_marquee(self) -> None:
+        """Abandon an in-progress region select (Escape)."""
+        self._rubber_band.hide()
+        self._marquee_origin = None
+        self._marquee_active = False
+
+    def nodes_in_rect(self, rect: QtCore.QRect) -> list[str]:
+        """Every visible node whose projected bounds touch ``rect``, in widget pixels.
+
+        Crossing semantics -- touching counts -- rather than full containment: the objects
+        a radiographic scene most often needs selected together are a source and detector
+        that stick out well past any comfortable drag, and a window-mode marquee would
+        refuse all of them.
+
+        The test is against the projected world AABB, so it is conservative: a diagonal
+        thin object can be caught by a rectangle its geometry misses. That is the right
+        error to make for a selection tool, and the exact per-pixel answer is already
+        available through clicking, which reads the object-ID buffer.
+        """
+        aspect = self.width() / max(self.height(), 1)
+        vp = self.camera.view_projection(aspect)
+        found: list[str] = []
+        for node in self.scene:
+            if not node.visible:
+                continue
+            box = self._project_bounds(node, vp)
+            if box is not None and rect.intersects(box):
+                found.append(node.node_id)
+        return found
+
+    def _project_bounds(self, node: Node, vp: NDArray[np.float64]) -> QtCore.QRect | None:
+        """The node's world AABB projected to a widget-pixel rectangle, or ``None``."""
+        lo, hi = node.bounds_world()
+        corners = np.array(
+            [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
+            dtype=np.float64,
+        )
+        clip = np.hstack([corners, np.ones((8, 1))]) @ np.asarray(vp, dtype=np.float64).T
+        w = clip[:, 3]
+        # Corners behind the eye project to nonsense. Dropping them is approximate for an
+        # object straddling the near plane, which is a case a drag-select cannot be
+        # precise about anyway.
+        visible = w > 1e-9
+        if not visible.any():
+            return None
+        ndc = clip[visible, :2] / w[visible, None]
+        px = (ndc[:, 0] + 1.0) * 0.5 * self.width()
+        py = (1.0 - ndc[:, 1]) * 0.5 * self.height()
+        return QtCore.QRect(
+            QtCore.QPoint(int(np.floor(px.min())), int(np.floor(py.min()))),
+            QtCore.QPoint(int(np.ceil(px.max())), int(np.ceil(py.max()))),
+        )
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Cursor-centred zoom."""
-        steps = event.angleDelta().y() / 120.0
+        steps = (event.angleDelta().y() / 120.0) * float(
+            self.config.camera.zoom_sensitivity
+        )
         aspect = self.width() / max(self.height(), 1)
         self.camera.zoom_at_cursor(steps, self._ndc(event.position()), aspect)
         self.cameraChanged.emit()
@@ -1079,7 +2233,10 @@ class GLViewport(QOpenGLWidget):
             event.ignore()
             return
         node_id = self._pick_id(QtCore.QPointF(event.pos()))
-        if node_id and node_id != self.selected_id and not self.lock_selection:
+        # Right-clicking inside an existing multi-selection keeps it: the menu is about to
+        # offer operations on "the selection", and silently shrinking it to one object
+        # first is how a user ends up deleting only a third of what they meant to.
+        if node_id and not self.is_selected(node_id) and not self.lock_selection:
             self._select(node_id)
         self.contextMenuRequested.emit(event.globalPos())
         event.accept()
@@ -1119,6 +2276,8 @@ class GLViewport(QOpenGLWidget):
         elif key == QtCore.Qt.Key.Key_Escape:
             if self.gizmo.dragging:
                 self._cancel_gizmo_drag()
+            elif self._marquee_active:
+                self.cancel_marquee()
             elif self.selected_id:
                 self._select(None)
             return
@@ -1136,6 +2295,9 @@ class GLViewport(QOpenGLWidget):
         elif key == QtCore.Qt.Key.Key_S:
             self.snap_enabled = not self.snap_enabled
             self.statusMessage.emit(f"Snap {'on' if self.snap_enabled else 'off'}")
+        elif key == QtCore.Qt.Key.Key_A and ctrl:
+            self.invert_selection() if shift else self.select_all()
+            return
         elif key == QtCore.Qt.Key.Key_A:
             self.angle_snap_enabled = not self.angle_snap_enabled
             self.statusMessage.emit(
@@ -1147,9 +2309,8 @@ class GLViewport(QOpenGLWidget):
                 f"Selection {'locked' if self.lock_selection else 'unlocked'}"
             )
         elif key == QtCore.Qt.Key.Key_F3:
-            self.shading = (
-                ShadingMode.SHADED if self.shading is ShadingMode.WIREFRAME
-                else ShadingMode.WIREFRAME
+            self.shading_mode = (
+                "shaded" if self.shading_mode == "wireframe" else "wireframe"
             )
         elif key == QtCore.Qt.Key.Key_F4:
             self.edged_faces = not self.edged_faces
@@ -1223,22 +2384,118 @@ class GLViewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ picking
     def zoom_extents(self, all_objects: bool = False) -> None:
-        """Z / Ctrl+Shift+Z."""
-        if not all_objects and self.selected_id:
-            node = self.scene.get(self.selected_id)
-            if node is not None:
-                self.camera.zoom_extents(node.bounds_world())
-                self.update()
-                return
+        """Z / Ctrl+Shift+Z -- frames the whole selection, however many objects it holds."""
+        nodes = [] if all_objects else self.selected_nodes()
+        if nodes:
+            bounds = [n.bounds_world() for n in nodes]
+            self.camera.zoom_extents(
+                (
+                    np.min([b[0] for b in bounds], axis=0),
+                    np.max([b[1] for b in bounds], axis=0),
+                )
+            )
+            self.update()
+            return
         self.camera.zoom_extents(self.scene.bounds(renderable_only=False))
         self.update()
 
-    def _select(self, node_id: str | None) -> None:
-        """Set the selection and tell the rest of the UI."""
-        self.selected_id = node_id
+    def select_all(self) -> None:
+        """Ctrl+A."""
+        if self.lock_selection:
+            return
+        self.set_selection([n.node_id for n in self.scene if n.visible])
+        self.statusMessage.emit(f"Selected {len(self._selection)} objects")
+
+    def invert_selection(self) -> None:
+        """Ctrl+I."""
+        if self.lock_selection:
+            return
+        self.set_selection(
+            [n.node_id for n in self.scene if n.visible and not self.is_selected(n.node_id)]
+        )
+
+    # ------------------------------------------------------------------ selection
+    @property
+    def selected_id(self) -> str | None:
+        """The active node -- the last one added to the selection, or ``None``.
+
+        Kept as the primary accessor because almost everything that acts on "the
+        selection" acts on one object: the Modify panel, the rename box, the material
+        swatch. Assigning to it replaces the whole selection, which is what a caller
+        writing ``viewport.selected_id = x`` means.
+        """
+        return self._selection[-1] if self._selection else None
+
+    @selected_id.setter
+    def selected_id(self, node_id: str | None) -> None:
+        self._selection = [node_id] if node_id else []
+
+    @property
+    def selected_ids(self) -> tuple[str, ...]:
+        """The whole selection, in the order it was built, active member last."""
+        return tuple(self._selection)
+
+    def selected_nodes(self) -> list[Node]:
+        """The selected nodes that still exist, in selection order."""
+        return [n for n in (self.scene.get(i) for i in self._selection) if n is not None]
+
+    def is_selected(self, node_id: str) -> bool:
+        """True when ``node_id`` is part of the current selection."""
+        return node_id in self._selection
+
+    def set_selection(self, node_ids: list[str] | tuple[str, ...]) -> None:
+        """Replace the selection wholesale, from the Scene Explorer or a script."""
+        wanted = [i for i in dict.fromkeys(node_ids) if self.scene.get(i) is not None]
+        if wanted == self._selection:
+            return
+        self._selection = wanted
+        self._emit_selection()
+
+    def _select(self, node_id: str | None, mode: str = "replace") -> None:
+        """Apply a pick to the selection.
+
+        ``mode`` follows the 3ds Max bindings of section 2.5: plain click replaces,
+        Ctrl toggles, Alt removes. Toggling rather than merely adding on Ctrl matters --
+        it is the only way to correct a mis-click without starting the selection again.
+        """
+        before = list(self._selection)
+        if node_id is None:
+            # Clicking empty space with a modifier held is a miss, not "deselect all":
+            # the user was reaching for an object and the ray went past it.
+            if mode == "replace":
+                self._selection = []
+        elif mode == "add":
+            self._selection = [i for i in self._selection if i != node_id] + [node_id]
+        elif mode == "remove":
+            self._selection = [i for i in self._selection if i != node_id]
+        elif mode == "toggle":
+            if node_id in self._selection:
+                self._selection = [i for i in self._selection if i != node_id]
+            else:
+                self._selection = [*self._selection, node_id]
+        else:
+            self._selection = [node_id]
+
         self.gizmo.hover = None
-        self.selectionChanged.emit(node_id or "")
+        if self._selection == before:
+            self.update()
+            return
+        self._emit_selection()
+
+    def _emit_selection(self) -> None:
+        """Announce a selection change once, to both audiences."""
+        self.selectionSetChanged.emit(list(self._selection))
+        self.selectionChanged.emit(self.selected_id or "")
         self.update()
+
+    @staticmethod
+    def _selection_mode(alt: bool, ctrl: bool) -> str:
+        """Modifier state to a selection mode (section 2.5)."""
+        if alt:
+            return "remove"
+        if ctrl:
+            return "toggle"
+        return "replace"
 
     def _pick_ids(self, pos: QtCore.QPointF) -> list[str]:
         """All nodes under the cursor, ordered nearest -> farthest.

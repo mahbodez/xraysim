@@ -19,6 +19,7 @@ This module never imports Qt.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -28,6 +29,8 @@ from xraysim.core.logging_config import get_logger
 from xraysim.core.transform import Transform
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Iterator
+
     from xraysim.core.nodes import Node
     from xraysim.core.scene import Scene
 
@@ -38,6 +41,7 @@ __all__ = [
     "EditMaterialCommand",
     "GroupCommand",
     "RemoveNodeCommand",
+    "ResetTransformCommand",
     "SetAttributeCommand",
     "SetMaterialCommand",
     "SetPivotCommand",
@@ -197,6 +201,76 @@ class SetPivotOffsetCommand:
     def label(self) -> str:
         """Undo-menu label."""
         return "Move Object (pivot fixed)"
+
+
+@dataclass
+class ResetTransformCommand:
+    """Reset XForm: bake rotation and scale into the geometry (section 7.8).
+
+    Unlike every other command here this one rewrites vertex data, so it stores the old
+    arrays. That is cheap rather than reckless: the arrays are never mutated in place
+    anywhere in the codebase, so undo holds a reference, not a copy, and resetting a
+    60k-triangle mesh costs one extra pointer.
+    """
+
+    node_id: str
+    new_transform: Transform
+    new_offset: Transform
+    vertices: Any
+    faces: Any
+    _old: tuple[Any, ...] | None = field(default=None, repr=False)
+
+    def do(self, scene: Scene) -> None:
+        """Swap in the baked geometry and the reset frame together."""
+        node = scene[self.node_id]
+        if self._old is None:
+            self._old = (
+                node.transform.copy(), node.pivot_offset.copy(), node.vertices, node.faces
+            )
+        self._apply(scene, self.new_transform, self.new_offset, self.vertices, self.faces)
+
+    def undo(self, scene: Scene) -> None:
+        """Restore the original geometry and frame."""
+        assert self._old is not None
+        self._apply(scene, *self._old)
+
+    def _apply(
+        self,
+        scene: Scene,
+        transform: Transform,
+        offset: Transform,
+        vertices: Any,
+        faces: Any,
+    ) -> None:
+        """Geometry and frame move together; applying one without the other is a lie."""
+        from xraysim.core.events import ChangeKind, SceneChanged
+
+        node = scene[self.node_id]
+        node.vertices = vertices
+        node.faces = faces
+        # The health report described the old vertex arrays. Keeping it would report
+        # watertightness for geometry that no longer exists.
+        node.health = None
+        node.pivot_offset = offset.copy()
+        scene.set_transform(self.node_id, transform.copy())
+        scene.changed.emit(
+            SceneChanged(
+                ChangeKind.OBJECT_GEOMETRY, self.node_id, fields=("vertices", "faces")
+            )
+        )
+
+    def serialize(self) -> dict[str, Any]:
+        """Session-replay record."""
+        return {
+            "type": "reset_xform",
+            "node_id": self.node_id,
+            "transform": self.new_transform.to_dict(),
+        }
+
+    @property
+    def label(self) -> str:
+        """Undo-menu label."""
+        return "Reset XForm"
 
 
 @dataclass
@@ -547,6 +621,23 @@ class CommandStack:
             raise RuntimeError("command group already open")
         self._group = []
         self._group_label = label
+
+    @contextlib.contextmanager
+    def group(self, label: str) -> Iterator[None]:
+        """Coalesce everything executed inside into one undo entry.
+
+        Nests safely: if a group is already open -- a gizmo drag, say -- the body joins it
+        instead of raising. That is what every multi-object operation needs, and getting
+        it wrong turns a stray mouse event into a crash rather than an extra undo entry.
+        """
+        if self._group is not None:
+            yield
+            return
+        self.begin_group(label)
+        try:
+            yield
+        finally:
+            self.end_group()
 
     def end_group(self) -> None:
         """Close the group and push it as a single undo entry."""
