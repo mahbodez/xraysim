@@ -30,9 +30,10 @@ __all__ = [
 
 DEFAULT_THEME = "graphite"
 
-_SETTINGS_ORG = "xraysim"
-_SETTINGS_APP = "xraysim"
-_SETTINGS_KEY = "ui/theme"
+SETTING_PATH = "app.theme"
+"""The theme is an application preference (spec v2 section 5.1), stored in the
+human-readable preferences file rather than in ``QSettings`` -- which on Windows means
+the registry, and a configuration a researcher cannot inspect or share."""
 
 _current_id: str = DEFAULT_THEME
 
@@ -257,13 +258,10 @@ def current_colors() -> Mapping[str, str]:
 
 
 def load_saved_theme() -> str:
-    """Read the user's preferred theme id from ``QSettings``, falling back to default."""
-    try:
-        from PySide6.QtCore import QSettings
-    except ImportError:  # pragma: no cover - headless import without Qt
-        return DEFAULT_THEME
-    settings = QSettings(_SETTINGS_ORG, _SETTINGS_APP)
-    value = str(settings.value(_SETTINGS_KEY, DEFAULT_THEME))
+    """Read the user's preferred theme id from the settings store."""
+    from xraysim.core.settings import settings
+
+    value = str(settings().get(SETTING_PATH))
     return value if value in THEMES else DEFAULT_THEME
 
 
@@ -271,11 +269,11 @@ def save_theme(theme_id: str) -> None:
     """Persist the chosen theme for the next launch."""
     if theme_id not in THEMES:
         return
-    from PySide6.QtCore import QSettings
+    from xraysim.core.settings import Layer, save_preferences, settings
 
-    settings = QSettings(_SETTINGS_ORG, _SETTINGS_APP)
-    settings.setValue(_SETTINGS_KEY, theme_id)
-    settings.sync()
+    store = settings()
+    store.set(SETTING_PATH, theme_id, layer=Layer.USER)
+    save_preferences(store)
 
 
 def apply_theme(theme_id: str | None = None, *, persist: bool = True) -> str:

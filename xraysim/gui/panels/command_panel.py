@@ -338,7 +338,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(self.name_label)
 
         note = QtWidgets.QLabel(
-            "Property stack â€” not a geometry modifier stack.\n"
+            "Property stack — not a geometry modifier stack.\n"
             "Geometry is rigid (specification section 1.1)."
         )
         from xraysim.gui.theme import set_label_role
@@ -589,7 +589,7 @@ class CommandPanel(QtWidgets.QTabWidget):
         layout.addWidget(detector_rollout)
 
         exposure_rollout = Rollout("Exposure")
-        self.aec_spin = _spin(0.1, 50.0, 0.05, 2, unit="ÂµGy", logarithmic=True)
+        self.aec_spin = _spin(0.1, 50.0, 0.05, 2, unit="µGy", logarithmic=True)
         self.aec_spin.setValue(2.5)
         self.aec_spin.setToolTip("Target detector air kerma for Auto Exposure (AEC)")
         exposure_rollout.body.addRow("AEC target", self.aec_spin)

@@ -40,6 +40,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Qt platform plugin (xcb, wayland, offscreen); overrides auto-detection",
     )
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="PATH=VALUE",
+        help="override a setting, e.g. --set viewport.aa.mode=fxaa",
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="ignore the user preferences file and run from schema defaults",
+    )
     parser.add_argument("--version", action="store_true", help="print the version and exit")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
 
@@ -50,6 +63,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     configure_logging(args.log_level)
+
+    # Settings first: the whole GUI is built from them, and precedence is
+    # preferences < session < env < CLI (spec v2 section 5.4).
+    from xraysim.core.settings import load_preferences, load_session, settings
+    from xraysim.core.settings.spec import SettingsError
+
+    store = settings()
+    if not args.no_config:
+        load_preferences(store)
+        load_session(store)
+    store.apply_env()
+    try:
+        store.apply_cli(args.overrides)
+    except SettingsError as exc:
+        parser.error(str(exc))
 
     from xraysim.gui import glsetup
 
@@ -79,7 +107,14 @@ def main(argv: list[str] | None = None) -> int:
     window = MainWindow(scene)
     window.gl_environment = gl_env
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        from xraysim.core.settings import save_session
+
+        # Session state only: window geometry stays with Qt, but last-used directories
+        # and the MRU are ours and belong in a readable file (section 5.1).
+        save_session(store)
 
 
 if __name__ == "__main__":

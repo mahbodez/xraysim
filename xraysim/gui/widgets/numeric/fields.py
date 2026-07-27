@@ -220,7 +220,7 @@ class Vector3Field(_CompositeField):
         self.link_button: QtWidgets.QToolButton | None = None
         if linkable:
             self.link_button = QtWidgets.QToolButton(self)
-            self.link_button.setText("âš­")
+            self.link_button.setText("⚭")
             self.link_button.setCheckable(True)
             self.link_button.setToolTip("Link axes: scrub one, move all three")
             self.link_button.setFixedWidth(20)

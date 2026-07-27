@@ -60,29 +60,13 @@ PREVIEW_SCALE = 0.25
 PREVIEW_THROTTLE_MS = 40
 """Coalescing window for live preview requests while a gizmo is being dragged."""
 
-SHORTCUTS = """\
-MMB drag             Pan
-Alt + MMB / LMB      Orbit
-Ctrl + Alt + MMB     Zoom
-Wheel                Zoom (cursor-centred)
-Z / Home             Zoom extents (selection / all)
-Ctrl+Shift+Z         Zoom extents all
-Q / W / E / R        Select / Move / Rotate / Scale
-X                    Toggle world / local gizmo space
-RMB during a drag    Cancel the transform
-Esc                  Cancel drag, or deselect
-Del                  Delete selected
-Ctrl+D               Clone selected
-F2                   Rename selected
-H / Alt+H            Hide selected / unhide all
-S / A                Toggle snap / angle snap
-G                    Toggle grid
-F3 / F4              Wireframe / edged faces
-T / L / F / P        Top / Left / Front / Perspective
-U                    Orthographic projection
-Ctrl+Z / Ctrl+Y      Undo / Redo
-Space                Lock selection
-F9 / F10             Render / ActiveShade"""
+MOUSE_BINDINGS = """\
+  MMB drag           Pan
+  Alt + MMB / LMB    Orbit
+  Ctrl + Alt + MMB   Zoom
+  Wheel              Zoom (cursor-centred)
+  RMB during a drag  Cancel the transform"""
+"""Mouse gestures are not in the keymap: they are not key sequences and are not remappable."""
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -95,6 +79,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene = scene if scene is not None else _default_scene()
         self.stack = CommandStack(self.scene)
         self.gl_environment: Any = None
+        self.keymap_actions: dict[str, QtGui.QAction] = {}
+        """Menu actions by keymap action id, so a rebind can be applied without a restart."""
+
+        self.preferences_dialog: Any = None
+        self._sync_scene_settings(self.scene)
 
         self.setWindowTitle("xraysim")
         self.resize(1600, 950)
@@ -185,22 +174,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.splitDockWidget(explorer, materials, QtCore.Qt.Orientation.Vertical)
 
     def _build_menus(self) -> None:
-        """Menu bar."""
+        """Menu bar. Every shortcut comes from the keymap, never from a literal here."""
         file_menu = self.menuBar().addMenu("&File")
-        self._action(file_menu, "&New Scene", "Ctrl+N", self.new_scene)
-        self._action(file_menu, "&Open Scene...", "Ctrl+O", self.open_scene)
-        self._action(file_menu, "&Save Scene As...", "Ctrl+S", self.save_scene_as)
+        self._action(file_menu, "&New Scene", "file.new", self.new_scene)
+        self._action(file_menu, "&Open Scene...", "file.open", self.open_scene)
+        self._action(file_menu, "&Save Scene As...", "file.save_as", self.save_scene_as)
         file_menu.addSeparator()
-        self._action(file_menu, "Import &Mesh...", "Ctrl+I", self.import_mesh)
-        self._action(file_menu, "Import &Volume...", "Ctrl+Shift+I", self.import_volume)
+        self._action(file_menu, "Import &Mesh...", "file.import_mesh", self.import_mesh)
+        self._action(file_menu, "Import &Volume...", "file.import_volume", self.import_volume)
         file_menu.addSeparator()
-        self._action(file_menu, "&Export Image...", "Ctrl+E", self.export_image)
+        self._action(file_menu, "&Export Image...", "file.export_image", self.export_image)
         file_menu.addSeparator()
-        self._action(file_menu, "E&xit", "Ctrl+Q", self.close)
+        self._action(file_menu, "&Preferences...", "file.preferences", self.show_preferences)
+        file_menu.addSeparator()
+        self._action(file_menu, "E&xit", "file.quit", self.close)
 
         edit_menu = self.menuBar().addMenu("&Edit")
-        self.undo_action = self._action(edit_menu, "&Undo", "Ctrl+Z", self.undo)
-        self.redo_action = self._action(edit_menu, "&Redo", "Ctrl+Y", self.redo)
+        self.undo_action = self._action(edit_menu, "&Undo", "edit.undo", self.undo)
+        self.redo_action = self._action(edit_menu, "&Redo", "edit.redo", self.redo)
         edit_menu.addSeparator()
         # These carry their key in the label rather than as a QAction shortcut: a
         # window-wide Del would swallow the key from the Scene Explorer's filter box.
@@ -218,18 +209,25 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
         view_menu = self.menuBar().addMenu("&View")
-        for label, key, name in (
-            ("&Top", "T", "top"), ("&Left", "L", "left"),
-            ("&Front", "F", "front"), ("&Perspective", "P", "perspective"),
+        for label, action_id, name in (
+            ("&Top", "view.top", "top"), ("&Left", "view.left", "left"),
+            ("&Front", "view.front", "front"),
+            ("&Perspective", "view.perspective", "perspective"),
         ):
             view_menu.addAction(
-                self._action(view_menu, label, key, lambda _=False, n=name: self.set_view(n))
+                self._action(
+                    view_menu, label, action_id, lambda _=False, n=name: self.set_view(n)
+                )
             )
         self._action(
-            view_menu, "&Orthographic", "U", lambda: self.viewport.set_projection(True)
+            view_menu, "&Orthographic", "view.orthographic",
+            lambda: self.viewport.set_projection(True),
         )
         view_menu.addSeparator()
-        self._action(view_menu, "Zoom &Extents", "Z", lambda: self.viewport.zoom_extents(True))
+        self._action(
+            view_menu, "Zoom &Extents", "view.zoom_extents",
+            lambda: self.viewport.zoom_extents(True),
+        )
         view_menu.addSeparator()
         theme_menu = view_menu.addMenu("&Theme")
         self.theme_group = QtGui.QActionGroup(self)
@@ -256,9 +254,10 @@ class MainWindow(QtWidgets.QMainWindow):
             view_menu.addAction(dock.toggleViewAction())
 
         render_menu = self.menuBar().addMenu("&Render")
-        self._action(render_menu, "&Render Now", "F9", self.render_now)
+        self._action(render_menu, "&Render Now", "render.now", self.render_now)
         self._action(
-            render_menu, "&ActiveShade (X-ray viewport)", "F10", self.toggle_activeshade
+            render_menu, "&ActiveShade (X-ray viewport)", "render.activeshade",
+            self.toggle_activeshade,
         )
         self.autoshade_action = self._action(
             render_menu, "ActiveShade &auto-update", None, self._request_preview,
@@ -279,22 +278,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self,
         menu: QtWidgets.QMenu,
         text: str,
-        shortcut: str | None,
+        action_id: str | None,
         slot: Any,
         *,
         checkable: bool = False,
         checked: bool = False,
     ) -> QtGui.QAction:
-        """Create and register a menu action."""
+        """Create and register a menu action, taking its shortcut from the keymap.
+
+        ``action_id`` names an entry in :data:`xraysim.core.settings.keymap.ACTIONS`, not a
+        key sequence: spec v2 section 5.7 requires that no shortcut be hard-coded in a
+        widget, so that rebinding one is a data change rather than a code change.
+        """
+        from xraysim.core.settings import keymap
+
         action = QtGui.QAction(text, self)
-        if shortcut:
-            action.setShortcut(QtGui.QKeySequence(shortcut))
+        if action_id:
+            sequence = keymap().primary(action_id)
+            if sequence:
+                action.setShortcut(QtGui.QKeySequence(sequence))
+            self.keymap_actions[action_id] = action
         if checkable:
             action.setCheckable(True)
             action.setChecked(checked)
         action.triggered.connect(slot)
         menu.addAction(action)
         return action
+
+    def refresh_shortcuts(self) -> None:
+        """Re-read the keymap after it has been edited, with no restart."""
+        from xraysim.core.settings import keymap
+
+        current = keymap()
+        for action_id, action in self.keymap_actions.items():
+            action.setShortcut(QtGui.QKeySequence(current.primary(action_id)))
 
     def _build_toolbar(self) -> None:
         """Main toolbar with the transform-mode buttons."""
@@ -733,6 +750,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         if not path:
             return
+        self._capture_scene_settings()
         save_scene(self.scene, path)
         self.status_message.setText(f"Saved {Path(path).name}")
 
@@ -740,6 +758,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """Replace the current scene, rebuilding everything that references it."""
         self.renderer.stop()
         self.scene = scene
+        self._sync_scene_settings(scene)
         self.stack = CommandStack(scene)
         self.viewport.scene = scene
         self.viewport.invalidate_mesh_cache()
@@ -955,9 +974,63 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"pivot ({target[0]:.0f}, {target[1]:.0f}, {target[2]:.0f}) mm"
             )
 
+    def show_preferences(self) -> None:
+        """Open the schema-generated Preferences dialog (spec v2 section 5.6).
+
+        Modeless, because most of what it changes is viewport appearance and the point is
+        to see the effect while adjusting it.
+        """
+        from xraysim.gui.dialogs.preferences import PreferencesDialog
+
+        if self.preferences_dialog is None:
+            self.preferences_dialog = PreferencesDialog(parent=self)
+            self.preferences_dialog.finished.connect(self._on_preferences_closed)
+        self.preferences_dialog.show()
+        self.preferences_dialog.raise_()
+        self.preferences_dialog.activateWindow()
+
+    def _on_preferences_closed(self, _result: int) -> None:
+        """Pick up any rebound shortcuts as soon as the dialog is dismissed."""
+        self.refresh_shortcuts()
+
+    def _sync_scene_settings(self, scene: Scene) -> None:
+        """Push a scene's stored settings into the SCENE layer of the store.
+
+        The previous scene's overrides are dropped first; leaking a crop box or a window
+        width from one patient's scene into the next is exactly the kind of quiet error
+        the tier separation exists to prevent.
+        """
+        from xraysim.core.settings import Layer, settings
+
+        store = settings()
+        with store.batch():
+            store.clear_layer(Layer.SCENE)
+            if scene.settings:
+                store.update(scene.settings, layer=Layer.SCENE)
+
+    def _capture_scene_settings(self) -> None:
+        """Copy the SCENE layer back onto the scene, ready to be saved."""
+        from xraysim.core.settings import Layer, settings
+
+        self.scene.settings = settings().layer_values(Layer.SCENE)
+
     def show_shortcuts(self) -> None:
-        """The section 10.3 shortcut table."""
-        QtWidgets.QMessageBox.information(self, "Shortcuts", SHORTCUTS)
+        """The current keymap, read from the settings layer rather than a literal table."""
+        from xraysim.core.settings import keymap
+
+        current = keymap()
+        lines: list[str] = []
+        for category in current.categories():
+            lines.append(f"\n{category}")
+            for action in current:
+                if action.category != category:
+                    continue
+                keys = ", ".join(current.bindings(action.id)) or "-"
+                lines.append(f"  {keys:<18s} {action.label}")
+        lines.append("\nMouse")
+        lines.append(MOUSE_BINDINGS)
+        lines.append("\nEdit shortcuts in File > Preferences > Keymap.")
+        QtWidgets.QMessageBox.information(self, "Shortcuts", "\n".join(lines))
 
     def show_limitations(self) -> None:
         """Surface the honest caveats in the UI, not only in the docs."""
