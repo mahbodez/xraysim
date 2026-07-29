@@ -114,6 +114,15 @@ which is precisely what a scaled-shell outline cannot do.
 With a multi-object selection the set is a **flag texture indexed by ID**, so outlining
 fifty objects costs one pass rather than fifty.
 
+**Every id an outline pass names is filtered against `_id_order` first**, in
+`_outline_passes`. The ID pass rebuilds that list every frame from what it actually drew,
+so an id held anywhere else can already be gone: deleting the object under the cursor
+leaves `hovered_id` pointing at it — `_sample_hover` only refreshes on a mouse *move*, and
+the cursor does not move when you press Del — and a volume never enters the ID buffer at
+all, yet can be hovered from the Scene Explorer. An unfiltered id reaches
+`_id_order.index` and raises, which takes the whole viewport into the fallback path above
+for the rest of the session.
+
 `viewport.selection.show_occluded_outline` defaults to `dimmed`, not `off`. With nested
 anatomy — a nodule inside a lung inside a body mesh — an outline that only appears where
 nothing occludes it is invisible exactly when it is most needed.

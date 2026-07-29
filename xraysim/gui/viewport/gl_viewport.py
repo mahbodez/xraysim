@@ -1437,29 +1437,50 @@ class GLViewport(QOpenGLWidget):
         self._flag_texture.write(flags.tobytes())
         return self._flag_texture
 
+    def _outline_passes(self, config: Any) -> list[tuple[list[str], str, bool]]:
+        """The outline passes to draw, each ``(node ids, colour, silhouette)``.
+
+        Contour lines go first because they surround everything, so selection and hover
+        draw over them.
+
+        **Both id sets are filtered against ``_id_order``**, which the ID pass rebuilds
+        every frame from what it actually drew. An id held elsewhere can therefore be
+        absent from it: deleting the node under the cursor is the ordinary way to produce
+        that -- the cursor has not moved, and :meth:`_sample_hover` only refreshes on a
+        mouse move -- and a volume, which never enters the ID buffer at all, can be
+        hovered from the Scene Explorer.
+
+        An unfiltered id reaches ``_id_order.index`` in :meth:`_draw_outlines` and raises
+        ``ValueError``. ``paintGL`` answers an exception by disabling the offscreen path
+        for the rest of the session, so the symptom is not a missing outline: it is a
+        viewport that permanently loses MSAA, its gradient background and its resolve
+        pass, from one Delete until the application is restarted.
+        """
+        styled = config.selection.outline_style in ("outline", "outline+rim")
+        selected = [i for i in self._selection if i in self._id_order]
+        hovered = self.hovered_id if self.hovered_id in self._id_order else None
+
+        passes: list[tuple[list[str], str, bool]] = []
+        if config.shading.silhouette:
+            passes.append(([], "#101214", True))
+        if styled and hovered and not self.is_selected(hovered):
+            passes.append(([hovered], config.selection.hover_color, False))
+        if styled and selected:
+            colour = (
+                config.selection.selected_hovered_color
+                if hovered in selected
+                else config.selection.selection_color
+            )
+            passes.append((selected, colour, False))
+        return passes
+
     def _draw_outlines(self, config: Any, size: tuple[int, int]) -> None:
         """Screen-space contour, selection and hover outlines from the IDs (section 2.1)."""
         import moderngl
 
         if self.targets.id_texture is None:
             return
-        styled = config.selection.outline_style in ("outline", "outline+rim")
-        selected = [i for i in self._selection if i in self._id_order]
-
-        # Passes in draw order, each (node ids, colour, silhouette). Contour lines go
-        # first because they surround everything, so selection and hover draw over them.
-        passes: list[tuple[list[str], str, bool]] = []
-        if config.shading.silhouette:
-            passes.append(([], "#101214", True))
-        if styled and self.hovered_id and not self.is_selected(self.hovered_id):
-            passes.append(([self.hovered_id], config.selection.hover_color, False))
-        if styled and selected:
-            colour = (
-                config.selection.selected_hovered_color
-                if self.hovered_id in selected
-                else config.selection.selection_color
-            )
-            passes.append((selected, colour, False))
+        passes = self._outline_passes(config)
         if not passes:
             return
 

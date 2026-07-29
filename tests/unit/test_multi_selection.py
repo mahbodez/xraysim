@@ -234,6 +234,66 @@ class TestSelectionState:
         assert set(window.viewport.selected_ids) == {a, b}
 
 
+class TestHoverOutlineOutlivesTheNodeItPointsAt:
+    """``hovered_id`` may name a node the ID pass no longer draws.
+
+    ``_sample_hover`` only refreshes on a mouse *move*, so deleting the object under the
+    cursor -- with Del, from the Scene Explorer, from the context menu -- leaves the id
+    behind. It used to reach ``_id_order.index`` and raise ``ValueError``; ``paintGL``
+    answers an exception by disabling the offscreen path permanently, so the whole
+    viewport lost MSAA, its gradient background and its resolve pass until the
+    application was restarted. That is why these assert on the pass *list*: the outline
+    is the trivial half of the damage.
+    """
+
+    def test_a_hovered_node_that_left_the_id_buffer_is_not_outlined(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        a, b = make_boxes(window, qapp, 2)
+        viewport = window.viewport
+        viewport.set_hovered(a)
+        window.on_selection_set([a])
+        window.delete_selected()
+        qapp.processEvents()
+        # What the next frame's ID pass would rebuild, now that `a` is gone. Staged by
+        # hand because an offscreen test has no framebuffer to run the pass into.
+        viewport._id_order = [b]
+
+        passes = viewport._outline_passes(viewport.config)
+
+        assert viewport.hovered_id == a, "the cursor did not move, so the id is still stale"
+        assert all(i in viewport._id_order for ids, _colour, _sil in passes for i in ids)
+
+    def test_a_live_hover_is_still_outlined(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        a, b = make_boxes(window, qapp, 2)
+        viewport = window.viewport
+        window.on_selection_set([])  # creating a box selects it; the hover pass is what is under test
+        viewport._id_order = [a, b]
+        viewport.set_hovered(a)
+
+        passes = viewport._outline_passes(viewport.config)
+
+        assert [ids for ids, _colour, sil in passes if not sil] == [[a]]
+
+    def test_deleting_the_hovered_node_keeps_the_offscreen_path(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        """The end-to-end statement of the bug. Needs a real GL context; see TODO.md."""
+        window.show()  # Qt only calls initializeGL once the widget is shown
+        qapp.processEvents()
+        if window.viewport._ctx is None:
+            pytest.skip("no OpenGL context on this machine")
+        (a,) = make_boxes(window, qapp, 1)
+        window.on_selection_set([a])
+        window.viewport.set_hovered(a)
+        window.viewport.repaint()
+        qapp.processEvents()
+
+        window.delete_selected()
+        qapp.processEvents()
+        window.viewport.repaint()
+        qapp.processEvents()
+
+        assert not window.viewport._offscreen_disabled
+        assert window.viewport.targets.valid
+
+
 class TestGizmoOverManyObjects:
     """Section 7.7: one gizmo, one rigid motion, one undo entry."""
 
