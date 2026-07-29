@@ -27,6 +27,15 @@ That separation is enforced, not just stated:
 anything in it throws. The fallback is worse-looking and never broken; a driver quirk must
 degrade the preview, not blank the widget.
 
+**It is also permanent for the session, and therefore loud.** `_report_fallback` logs it
+once at `ERROR`, with a traceback and with the state that tells a driver limit apart from
+a bug in one of the passes — renderer, target size and samples, render scale, what the
+scene holds, and whether the hovered id is still in the ID buffer. It is reported once
+rather than per frame because `paintGL` runs at frame rate. Being quiet about it is how
+this last went unnoticed: an exception in one pass costs MSAA, the gradient background,
+the resolve pass and every outline at once, and that reads as a shading, anti-aliasing or
+clipping bug rather than as a pass that threw.
+
 ```
   geometry FBO (multisampled)      background, grid, meshes, gadgets, volume slices
         |  resolve

@@ -383,6 +383,7 @@ class GLViewport(QOpenGLWidget):
         self.capabilities: Any = None
         self._effective_samples = 1
         self._offscreen_disabled = False
+        self._fallback_reported = False
         self._last_render_scale = 1.0
         self._frame_ms = 0.0
         self._pass_ms: dict[str, float] = {}
@@ -1128,15 +1129,65 @@ class GLViewport(QOpenGLWidget):
 
         try:
             self._paint_offscreen()
-        except Exception as exc:  # pragma: no cover - driver dependent
+        except Exception:
             # Same philosophy as initializeGL: a driver quirk in the multi-pass path must
             # degrade to a plain viewport, never to a blank widget or a hard crash. The
             # targets are dropped so the fallback is taken from here on rather than
             # rediscovered every frame.
-            logger.warning("offscreen viewport path failed, falling back: %s", exc)
+            self._report_fallback("the offscreen pass raised", exc_info=True)
             self.targets.release()
             self._offscreen_disabled = True
             self._paint_direct()
+
+    def _report_fallback(self, reason: str, *, exc_info: bool = False) -> None:
+        """Say -- once, at ERROR, with a traceback -- that the direct path has taken over.
+
+        The fallback is deliberately invisible to the user: a driver quirk must degrade
+        the preview, not blank the widget. That is exactly why it has to be loud here,
+        because what it silently costs is not subtle -- MSAA, the gradient background, the
+        resolve pass and every selection outline, for the rest of the session -- and it
+        has been mistaken for a shading, anti-aliasing or clipping bug more than once.
+
+        Reported once per session because ``paintGL`` runs at frame rate. The state dumped
+        with it is what separates a real driver limit from a bug in one of the passes: a
+        stale hovered id, an id buffer that does not contain what something is asking to
+        outline, or an empty scene are all things the pass itself got wrong.
+        """
+        if self._fallback_reported:
+            return
+        self._fallback_reported = True
+        meshes = sum(1 for n in self.scene if isinstance(n, MeshNode) and n.visible)
+        volumes = sum(1 for n in self.scene if isinstance(n, VolumeNode) and n.visible)
+        stale = self.hovered_id is not None and self.hovered_id not in self._id_order
+        logger.error(
+            "viewport fell back to the direct path: %s.\n"
+            "  This is permanent for the session; it costs MSAA, the gradient background, "
+            "the resolve pass and every selection outline.\n"
+            "  renderer      %s (%s)\n"
+            "  targets       %d x %d, %d sample(s) of %d requested, valid=%s\n"
+            "  render scale  %.3g%s\n"
+            "  scene         %d visible mesh(es), %d visible volume(s), %d id(s) in the "
+            "ID buffer\n"
+            "  hovered       %r%s\n"
+            "  selection     %r",
+            reason,
+            getattr(self.capabilities, "renderer", "?"),
+            getattr(self.capabilities, "version", "?"),
+            self.targets.size[0],
+            self.targets.size[1],
+            self.targets.samples,
+            self._requested_samples(self.config, self._is_interactive()),
+            self.targets.valid,
+            self._last_render_scale,
+            " (interactive)" if self._is_interactive() else "",
+            meshes,
+            volumes,
+            len(self._id_order),
+            self.hovered_id,
+            " -- STALE, not in the ID buffer" if stale else "",
+            self._selection,
+            exc_info=exc_info,
+        )
 
     def _paint_offscreen(self) -> None:
         """The multi-pass path: geometry, IDs, resolve, outlines (section 1.2)."""
@@ -1163,7 +1214,9 @@ class GLViewport(QOpenGLWidget):
             self.targets.ensure(self._ctx, size, samples)
         if not self.targets.valid:
             # No offscreen targets on this driver: fall back to drawing straight into
-            # Qt's framebuffer. Worse-looking, never broken.
+            # Qt's framebuffer. Worse-looking, never broken. `ViewportTargets.ensure` has
+            # already logged why the build failed; this says what the failure costs.
+            self._report_fallback(f"no offscreen targets for {size[0]}x{size[1]} at {samples}x")
             self._paint_direct()
             return
         self._effective_samples = self.targets.samples

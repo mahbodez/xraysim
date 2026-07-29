@@ -293,6 +293,25 @@ class TestHoverOutlineOutlivesTheNodeItPointsAt:
         assert not window.viewport._offscreen_disabled
         assert window.viewport.targets.valid
 
+    def test_the_fallback_is_reported_loudly_and_once(self, window, qapp, caplog) -> None:  # type: ignore[no-untyped-def]
+        """A silent degradation is how this went unnoticed; see ``_report_fallback``."""
+        import logging
+
+        (a,) = make_boxes(window, qapp, 1)
+        viewport = window.viewport
+        viewport.set_hovered(a)
+        viewport._id_order = []
+
+        with caplog.at_level(logging.ERROR, logger="xraysim.gui.viewport.gl_viewport"):
+            viewport._report_fallback("a test said so")
+            viewport._report_fallback("and again")
+
+        records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(records) == 1, "paintGL runs at frame rate; report once, not per frame"
+        message = records[0].getMessage()
+        assert "a test said so" in message
+        assert "STALE" in message and a in message
+
 
 class TestGizmoOverManyObjects:
     """Section 7.7: one gizmo, one rigid motion, one undo entry."""
