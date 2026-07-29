@@ -213,6 +213,19 @@ neither the d3d12 Gallium driver nor Zink is reachable through XWayland in that
 configuration. The preview draws only wireframes and a few shaded meshes, so this is not
 a practical limitation.
 
+## 10b. Frozen Windows GUI still needs host CUDA and OpenGL
+
+`python tools/build_gui_exe.py` produces `dist/xraysim-gui/` (PyInstaller onedir). That
+bundle ships the Python deps, including Warp and PySide6, but **not** the NVIDIA CUDA
+toolkit and **not** a system OpenGL ICD. GPU renders and the 3D viewport therefore have
+the same host requirements as the editable install. macOS / Linux freezes are not
+provided yet.
+
+The freeze deliberately omits ICU / UCRT stub DLLs (`icuuc.dll`, `icudt*.dll`,
+`ucrtbase.dll`, `api-ms-win-*`) so Windows System32 supplies them — shipping conda's
+copies shadows those and breaks `import PySide6.QtWidgets`. Use `dist\xraysim-gui\`,
+not the intermediate `build\` tree.
+
 ## 11. Measured performance against the section 13.1 targets
 
 Measured on an RTX 5070 Laptop GPU (8 GB, sm_120), two mesh objects of ~20k triangles,

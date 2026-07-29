@@ -104,6 +104,21 @@ xraysim sweep sweep.json --dry-run
 xraysim-gui [scene.json]
 ```
 
+### Windows executable (optional)
+
+Freeze a self-contained onedir build (build-time PyInstaller; not a runtime dependency):
+
+```bash
+conda activate xraysim
+conda install -c conda-forge pyinstaller   # once
+python tools/build_gui_exe.py
+```
+
+The result is `dist/xraysim-gui/xraysim-gui.exe`. Launch it the same way as
+`xraysim-gui` (optional scene path, `--version`, `--set`, …). GPU X-ray renders still
+need a normal host NVIDIA/CUDA install — the freeze does not bundle the CUDA toolkit.
+OpenGL for the 3D viewport comes from the system, as with the editable install.
+
 3ds Max navigation and panel scheme: a single 3D viewport with a dockable X-ray render
 view. The viewport draws preview shading only and never a radiograph — see
 [docs/viewport.md](docs/viewport.md).

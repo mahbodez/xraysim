@@ -40,13 +40,15 @@ Verified 2026-07-27 against the installed distributions' own metadata
 
 ## Build-time only — not runtime dependencies
 
-These are needed only to *regenerate* the shipped data tables. Nothing under `xraysim/`
-imports them, and they are absent from `[project.dependencies]`.
+These are needed only to *regenerate* the shipped data tables or to *freeze* a GUI
+executable. Nothing under `xraysim/` imports them, and they are absent from
+`[project.dependencies]`.
 
-| Package | Purpose | Licence | Verdict |
-|---|---|---|---|
+| Package | Version checked | Purpose | Licence | Verdict |
+|---|---|---|---|---|
 | `spekpy` | 2.5.4 | generates `data/spectra_w.npz` | **MIT** | **Verified.** Section 4.1 says: "Do not add `spekpy` as a runtime dependency without first verifying its licence… Optional integration behind a feature flag is acceptable." Its licence is MIT (Bujila & Poludniowski), which is compatible. It is used **build-time only**, by `tools/build_spectra.py`. The shipped `.npz` is a plain data table; the physics models it implements are published (Poludniowski et al., *Med Phys* 48:3630, 2021; Bujila et al., *Phys Med* 75:44, 2020) and are cited in the generator's header. |
-| `matplotlib` | CLI plotting (`xraysim materials --plot`) | PSF/BSD-style | OK — imported lazily inside the CLI plot commands only |
+| `matplotlib` | — | CLI plotting (`xraysim materials --plot`) | PSF/BSD-style | OK — imported lazily inside the CLI plot commands only |
+| `pyinstaller` | 6.21.0 | freezes the GUI (`tools/build_gui_exe.py`) | **GPL-2.0-or-later with Bootloader Exception** | **OK as build-time only.** Verified 2026-07-29. The Bootloader Exception exists so a program frozen with PyInstaller is *not* GPL-contaminated; the frozen `xraysim-gui` remains Apache-2.0. Nothing under `xraysim/` imports PyInstaller. Not added to `pyproject.toml` (install with `conda install -c conda-forge pyinstaller`). Transitive build helpers: `altgraph` (MIT), `pefile` (MIT), `pywin32-ctypes` (BSD-3-Clause), `pyinstaller-hooks-contrib` (Apache-2.0 *or* GPL-2.0; we rely on Apache-2.0). |
 
 ## Explicitly rejected
 
