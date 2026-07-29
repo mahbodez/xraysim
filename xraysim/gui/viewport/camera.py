@@ -155,6 +155,33 @@ class Camera:
         return self.projection_matrix(aspect) @ self.view_matrix()
 
     # ------------------------------------------------------------------ navigation
+    def retarget(self, point: NDArray[np.float64]) -> None:
+        """Orbit around ``point`` from here, without moving the eye.
+
+        The eye is *derived* from ``target``, ``distance``, ``azimuth`` and ``elevation``,
+        so assigning ``target`` on its own teleports the camera: it keeps the old distance
+        and angles and swings the eye to wherever they now point. That is what made the
+        "orbit focal point" preference look broken -- picking a focal point threw the view
+        away instead of changing what it pivoted about.
+
+        Re-solving the spherical coordinates against the eye's current position changes
+        only what the camera orbits, which is the whole point of the setting.
+        """
+        eye = self.eye
+        offset = eye - np.asarray(point, dtype=np.float64)
+        distance = float(np.linalg.norm(offset))
+        if distance < self.MIN_DISTANCE:
+            return
+        u = offset / distance
+        self.target = np.asarray(point, dtype=np.float64).copy()
+        self.distance = distance
+        self.elevation = float(
+            np.clip(math.asin(np.clip(u[2], -1.0, 1.0)), -self.MAX_ELEVATION, self.MAX_ELEVATION)
+        )
+        # eye offset is [cos(el) sin(az), -cos(el) cos(az), sin(el)], so the azimuth comes
+        # straight back out of the horizontal pair.
+        self.azimuth = float(math.atan2(u[0], -u[1]))
+
     def orbit(self, dx_px: float, dy_px: float, speed: float = 0.006) -> None:
         """Alt + MMB drag."""
         self.azimuth -= dx_px * speed

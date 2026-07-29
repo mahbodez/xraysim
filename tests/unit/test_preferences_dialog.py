@@ -87,11 +87,12 @@ class TestGeneration:
         assert dialog._editors["viewport.aa.mode"].toolTip() == spec.tooltip
 
     def test_settings_with_a_custom_widget_are_routed_to_it(self, dialog) -> None:  # type: ignore[no-untyped-def]
-        spec = dialog.store.spec("viewport.volume.transfer_function")
-        assert spec.widget == "transfer_function"
+        spec = dialog.store.spec("app.keymap")
+        assert spec.widget == "keymap"
         editor = dialog._editors[spec.path]
-        assert isinstance(editor, QtWidgets.QLabel)
-        assert "transfer-function" in editor.text()
+        # Routed to the registered editor rather than the combo box its ENUM kind
+        # would otherwise have produced.
+        assert not isinstance(editor, QtWidgets.QComboBox)
 
 
 class TestLiveApply:
@@ -107,9 +108,9 @@ class TestLiveApply:
     def test_a_change_is_written_to_the_preferences_file(self, dialog, tmp_path) -> None:  # type: ignore[no-untyped-def]
         combo = dialog._editors["viewport.aa.mode"]
         assert isinstance(combo, QtWidgets.QComboBox)
-        combo.setCurrentIndex(combo.findData("fxaa"))
+        combo.setCurrentIndex(combo.findData("off"))
         data = json.loads((tmp_path / "preferences.json").read_text(encoding="utf-8"))
-        assert data["viewport"]["aa"]["mode"] == "fxaa"
+        assert data["viewport"]["aa"]["mode"] == "off"
 
     def test_a_setting_change_reaches_subscribers(self, dialog) -> None:  # type: ignore[no-untyped-def]
         seen: list[str] = []
@@ -141,7 +142,7 @@ class TestLiveApply:
         assert editor.value() == 4
 
     def test_reset_category_clears_the_whole_page(self, dialog) -> None:  # type: ignore[no-untyped-def]
-        dialog.store.set("viewport.aa.mode", "ssaa", layer=Layer.USER)
+        dialog.store.set("viewport.aa.mode", "off", layer=Layer.USER)
         dialog.store.set("viewport.aa.msaa_samples", 8, layer=Layer.USER)
         dialog._reset_category("Viewport/Quality")
         assert dialog.store.get("viewport.aa.mode") == "msaa"
@@ -189,7 +190,7 @@ class TestImportExport:
     """Section 5.6: a preference set is a file you can share."""
 
     def test_export_then_import_round_trips(self, dialog, tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-        dialog.store.set("viewport.aa.mode", "ssaa", layer=Layer.USER)
+        dialog.store.set("viewport.aa.mode", "off", layer=Layer.USER)
         from xraysim.core.settings import save_preferences
         from xraysim.core.settings.storage import load_document
 
@@ -201,7 +202,7 @@ class TestImportExport:
 
         document = load_document(exported, dialog.store.specs)
         dialog.store.update(document.values, layer=Layer.USER)
-        assert dialog.store.get("viewport.aa.mode") == "ssaa"
+        assert dialog.store.get("viewport.aa.mode") == "off"
 
 
 class TestKeymapEditor:

@@ -7,11 +7,12 @@ Layout::
     +-----------------------------------------------+  Command     |
     |                                               |  Panel       |
     |         3D Viewport                           |  +--------+  |
-    |         (Shaded / Wireframe / X-ray)          |  |Create  |  |
-    |                         +--------+            |  |Modify  |  |
-    |                         |ViewCube|            |  |Display |  |
-    |                         +--------+            |  |Render  |  |
-    |                                               |  +--------+  |
+    |         (Shaded / Flat / Edged / Matcap /     |  |Create  |  |
+    |          Wireframe)                           |  |Modify  |  |
+    |                         +--------+            |  |Display |  |
+    |                         |ViewCube|            |  |Render  |  |
+    |                         +--------+            |  +--------+  |
+    |                                               |              |
     +-----------------------------------------------+              |
     |  Status bar: coords, SID/SOD/mag, fps, mode   |              |
     +-----------------------------------------------+--------------+
@@ -52,7 +53,7 @@ from xraysim.gui.panels.hierarchy import HierarchyPanel
 from xraysim.gui.panels.material_editor import MaterialEditor
 from xraysim.gui.panels.render_view import LogPanel, MeshHealthPanel, RenderView
 from xraysim.gui.panels.scene_explorer import SceneExplorer
-from xraysim.gui.viewport.gl_viewport import SHADING_MODES, GLViewport, ShadingMode
+from xraysim.gui.viewport.gl_viewport import SHADING_MODES, GLViewport
 from xraysim.render.progressive import ProgressiveRenderer, RenderQuality
 
 logger = get_logger(__name__)
@@ -335,16 +336,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         render_menu = self.menuBar().addMenu("&Render")
         self._action(render_menu, "&Render Now", "render.now", self.render_now)
-        self._action(
-            render_menu, "&ActiveShade (X-ray viewport)", "render.activeshade",
-            self.toggle_activeshade,
-        )
         self.autoshade_action = self._action(
-            render_menu, "ActiveShade &auto-update", None, self._request_preview,
+            render_menu, "&Auto-update preview", None, self._request_preview,
             checkable=True, checked=True,
         )
         self.autoshade_action.setToolTip(
-            "Re-render continuously while the scene is edited or dragged"
+            "Re-render the Render View continuously while the scene is edited or dragged"
         )
         render_menu.addSeparator()
         self._action(render_menu, "Auto &Exposure (AEC)", None, self.auto_exposure)
@@ -482,7 +479,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.command_panel.sceneEdited.connect(self.on_scene_edited)
         self.command_panel.objectCreated.connect(self.on_object_created)
         self.material_editor.materialChanged.connect(self.on_scene_edited)
-        self.render_view.invert_check.toggled.connect(self.set_xray_invert)
 
         self.command_panel.grid_check.toggled.connect(self._set_show_grid)
         self.command_panel.edged_check.toggled.connect(self._set_edged_faces)
@@ -675,7 +671,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.on_scene_edited()
 
     def on_transform_changing(self, node_id: str) -> None:
-        """Live feedback during a drag: numeric readout and ActiveShade preview."""
+        """Live feedback during a drag: numeric readout and preview render."""
         self.command_panel.set_node(node_id)
         self._update_status()
         self.schedule_preview()
@@ -949,7 +945,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.update()
 
     def set_shading(self, name: str) -> None:
-        """Switch viewport shading, including ActiveShade.
+        """Switch viewport shading.
 
         Accepts either a ``viewport.shading.mode`` key or one of the display labels, so a
         combo box, a menu action and a script can all call it. The setting is the only
@@ -962,19 +958,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if mode is None:
             return
         self.viewport.shading_mode = mode
-        if self.viewport.shading is ShadingMode.XRAY:
-            self.renderer.request_interactive()
         self.viewport.update()
-
-    def toggle_activeshade(self) -> None:
-        """F10."""
-        self.set_shading(
-            "shaded" if self.viewport.shading is ShadingMode.XRAY else "xray_activeshade"
-        )
-
-    def _xray_image_missing(self) -> bool:
-        """True when ActiveShade has nothing to show yet."""
-        return getattr(self.viewport, "_xray_image", None) is None
 
     def _apply_app_settings(self) -> None:
         """Push ``app.*`` onto the objects that own the behaviour it describes."""
@@ -1016,10 +1000,6 @@ class MainWindow(QtWidgets.QMainWindow):
         toolbar can disagree, which is precisely the bug this replaced.
         """
         mode = self.viewport.shading_mode
-        # Entering ActiveShade from Preferences has to kick a render, exactly as entering
-        # it from the toolbar does, or the viewport goes blank and stays blank.
-        if self.viewport.shading is ShadingMode.XRAY and self._xray_image_missing():
-            self.renderer.request_interactive()
         for combo in (self.shading_combo, self.command_panel.shading_combo):
             index = combo.findData(mode)
             if index >= 0 and combo.currentIndex() != index:
@@ -1029,7 +1009,6 @@ class MainWindow(QtWidgets.QMainWindow):
         for check, value in (
             (self.command_panel.grid_check, self.viewport.show_grid),
             (self.command_panel.edged_check, self.viewport.edged_faces),
-            (self.render_view.invert_check, self.viewport.xray_invert),
         ):
             if check.isChecked() != value:
                 check.blockSignals(True)
@@ -1043,12 +1022,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_edged_faces(self, on: bool) -> None:
         self.viewport.edged_faces = on
         self.viewport.update()
-
-    def set_xray_invert(self, invert: bool) -> None:
-        """Keep ActiveShade's polarity in step with the Render View."""
-        self.viewport.xray_invert = invert
-        if self.viewport.shading is ShadingMode.XRAY:
-            self.viewport.update()
 
     def set_view(self, name: str) -> None:
         """Standard camera views."""
@@ -1275,9 +1248,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _make_renderer(self, scene: Scene) -> ProgressiveRenderer:
         """Build the progressive renderer with the interactive rung pinned.
 
-        Pinning the preview settings keeps ActiveShade responsive: F9 raises the full
-        render to the detector's native resolution without dragging the preview up with
-        it (section 7.4).
+        Pinning the preview settings keeps the interactive rung responsive: F9 raises the
+        full render to the detector's native resolution without dragging the preview up
+        with it (section 7.4).
         """
         return ProgressiveRenderer(
             scene,
@@ -1291,13 +1264,15 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def _preview_settings(self) -> RenderSettings:
-        """Settings for the interactive ActiveShade rung."""
+        """Settings for the interactive preview rung."""
         from xraysim.core.settings import settings
 
         return RenderSettings(
             aovs=("intensity", "object_id"),
             subsamples=1,
-            resolution_scale=float(settings().get("viewport.performance.xray_preview_scale")),
+            resolution_scale=float(
+                settings().get("viewport.performance.xray_preview_scale")
+            ),
             apply_noise=False,
             apply_postproc=False,
             apply_mtf=False,
@@ -1307,7 +1282,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """Ask for a preview render soon, coalescing bursts of edits."""
         if not self.autoshade_action.isChecked():
             return
-        if not (self.viewport.shading is ShadingMode.XRAY or self.dock_render.isVisible()):
+        if not self.dock_render.isVisible():
             return
         if not self._preview_timer.isActive():
             self._preview_timer.start()
@@ -1345,11 +1320,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_render_result(self, result: Any, quality: RenderQuality) -> None:
         """UI-thread render result handler."""
         self.render_view.set_result(result)
-        self.viewport.set_xray_image(
-            np.asarray(result.intensity),
-            object_id=result.aovs.object_id,
-            object_ids=result.aovs.object_ids,
-        )
         stats = self.renderer.stats
         self.status_fps.setText(
             f"{quality.value}: {stats.get('last_seconds', 0) * 1e3:.0f} ms "

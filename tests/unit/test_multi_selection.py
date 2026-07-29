@@ -835,3 +835,80 @@ class TestToolsFollowTheSelection:
             np.asarray(window.viewport.camera.target, dtype=float), centre, atol=1.0
         )
         assert b  # the middle box is not selected and must not drag the frame off centre
+
+
+class TestOrbitFocalPoint:
+    """``viewport.camera.focal_point``: change what the camera orbits, not where it is.
+
+    The camera derives its eye from ``target`` plus spherical coordinates, so assigning
+    ``target`` alone keeps the old distance and angles and swings the eye somewhere else
+    entirely. That is what made this setting look broken -- choosing a focal point threw
+    the view away instead of re-pivoting it.
+    """
+
+    def test_retargeting_does_not_move_the_eye(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        camera = window.viewport.camera
+        eye_before = np.array(camera.eye, dtype=float)
+        camera.retarget(np.array([137.0, -42.0, 61.0]))
+        np.testing.assert_allclose(np.array(camera.eye, dtype=float), eye_before, atol=1e-6)
+        np.testing.assert_allclose(camera.target, [137.0, -42.0, 61.0], atol=1e-9)
+
+    def test_the_selection_becomes_the_orbit_centre(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        from xraysim.core.settings import settings
+
+        a, b, _c = make_boxes(window, qapp)
+        settings().set("viewport.camera.focal_point", "selection")
+        window.on_selection_set([b])
+        eye_before = np.array(window.viewport.camera.eye, dtype=float)
+
+        window.viewport._orbit_focus(QtCore.QPointF(400.0, 300.0))
+
+        centre = 0.5 * (
+            np.asarray(window.scene[b].bounds_world()[0])
+            + np.asarray(window.scene[b].bounds_world()[1])
+        )
+        np.testing.assert_allclose(window.viewport.camera.target, centre, atol=1e-6)
+        np.testing.assert_allclose(
+            np.array(window.viewport.camera.eye, dtype=float), eye_before, atol=1e-6
+        )
+        assert a  # the unselected box must not influence the centre
+
+    def test_scene_center_policy_uses_the_whole_scene(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        from xraysim.core.settings import settings
+
+        make_boxes(window, qapp)
+        settings().set("viewport.camera.focal_point", "scene_center")
+        window.viewport._orbit_focus(QtCore.QPointF(400.0, 300.0))
+        np.testing.assert_allclose(
+            window.viewport.camera.target, window.scene.center(), atol=1e-6
+        )
+
+    def test_fixed_policy_leaves_the_target_alone(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        from xraysim.core.settings import settings
+
+        a, _b, _c = make_boxes(window, qapp)
+        settings().set("viewport.camera.focal_point", "fixed")
+        window.on_selection_set([a])
+        before = np.array(window.viewport.camera.target, dtype=float)
+        window.viewport._orbit_focus(QtCore.QPointF(400.0, 300.0))
+        np.testing.assert_allclose(window.viewport.camera.target, before, atol=1e-12)
+
+    def test_an_empty_selection_does_not_snap_to_the_origin(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        from xraysim.core.settings import settings
+
+        make_boxes(window, qapp)
+        settings().set("viewport.camera.focal_point", "selection")
+        window.on_selection_set([])
+        before = np.array(window.viewport.camera.target, dtype=float)
+        window.viewport._orbit_focus(QtCore.QPointF(400.0, 300.0))
+        np.testing.assert_allclose(window.viewport.camera.target, before, atol=1e-12)
+
+    def test_orbiting_after_a_retarget_keeps_the_new_centre(self, window, qapp) -> None:  # type: ignore[no-untyped-def]
+        """The point of the setting: the view swings around the chosen point."""
+        camera = window.viewport.camera
+        centre = np.array([200.0, 0.0, 0.0])
+        camera.retarget(centre)
+        radius = float(np.linalg.norm(np.array(camera.eye, dtype=float) - centre))
+        camera.orbit(120.0, 40.0)
+        after = float(np.linalg.norm(np.array(camera.eye, dtype=float) - centre))
+        assert after == pytest.approx(radius, rel=1e-9)

@@ -39,16 +39,17 @@ __all__ = [
 
 @dataclass
 class AASettings:
-    """Anti-aliasing (section 1.2, 1.4).
+    """Anti-aliasing (section 1.2).
 
-    Rasterized geometry and the ray-cast modes need *different* solutions: MSAA does
-    nothing for ActiveShade or the volume march, which is why ``max_accum_samples``
-    exists alongside ``msaa_samples`` rather than instead of it.
+    MSAA only. FXAA and SSAA were declared here and are gone: FXAA blurs the thin
+    high-contrast lines this viewport is mostly made of -- grid, wireframes, gizmo axes,
+    beam helpers -- and SSAA duplicated what the interactive render scale already does,
+    for a whole extra framebuffer.
     """
 
     mode: str = setting(
         "msaa",
-        choices=("off", "msaa", "fxaa", "msaa+fxaa", "ssaa"),
+        choices=("off", "msaa"),
         label="Anti-aliasing",
         category="Viewport/Quality",
         tooltip=(
@@ -73,39 +74,11 @@ class AASettings:
         ),
         invalidates="viewport",
     )
-    render_scale: float = setting(
-        1.0,
-        minimum=0.5,
-        maximum=2.0,
-        step=0.05,
-        decimals=2,
-        label="Render scale (SSAA)",
-        category="Viewport/Quality",
-        tooltip=(
-            "Supersampling factor. Above 1.0 the viewport renders larger and is "
-            "downsampled with a Mitchell kernel, not bilinear."
-        ),
-        invalidates="viewport",
-    )
     interactive_downgrade: bool = setting(
         True,
         label="Downgrade while navigating",
         category="Viewport/Quality",
         tooltip="Drop anti-aliasing and render scale during orbit/pan/zoom, restore on idle.",
-        invalidates="viewport",
-    )
-    max_accum_samples: int = setting(
-        64,
-        minimum=1,
-        maximum=1024,
-        step=1,
-        label="Max accumulated samples",
-        category="Viewport/Quality",
-        tooltip=(
-            "Idle-time temporal accumulation cap for the ray-cast modes (X-ray "
-            "ActiveShade and the volume preview). Jittered per-pixel and per-focal-spot, "
-            "so the interactive preview converges toward the physically correct blur."
-        ),
         invalidates="viewport",
     )
 
@@ -116,10 +89,10 @@ class ShadingSettings:
 
     mode: str = setting(
         "shaded",
-        choices=("shaded", "flat", "wireframe", "edged_faces", "matcap", "xray_activeshade"),
+        choices=("shaded", "flat", "wireframe", "edged_faces", "matcap"),
         label="Shading mode",
         category="Viewport/Shading",
-        tooltip="How rasterized geometry is drawn. 'xray_activeshade' shows the renderer output.",
+        tooltip="How rasterized geometry is drawn in the 3D preview.",
         invalidates="viewport",
         scene_overridable=True,
     )
@@ -156,34 +129,6 @@ class ShadingSettings:
         category="Viewport/Shading",
         invalidates="viewport",
     )
-    ssao_enabled: bool = setting(
-        False,
-        label="Ambient occlusion",
-        category="Viewport/Shading",
-        tooltip="Screen-space ambient occlusion. Off by default; costs a full-screen pass.",
-        invalidates="viewport",
-    )
-    ssao_radius: float = setting(
-        12.0,
-        minimum=0.1,
-        maximum=200.0,
-        step=0.5,
-        decimals=1,
-        unit="mm",
-        label="AO radius",
-        category="Viewport/Shading",
-        invalidates="viewport",
-    )
-    ssao_intensity: float = setting(
-        0.6,
-        minimum=0.0,
-        maximum=2.0,
-        step=0.05,
-        decimals=2,
-        label="AO intensity",
-        category="Viewport/Shading",
-        invalidates="viewport",
-    )
     silhouette: bool = setting(
         False,
         label="Contour lines",
@@ -197,10 +142,9 @@ class ShadingSettings:
 class ColorSettings:
     """Colour management (section 1.5).
 
-    The two tone paths are deliberately separate and labelled as such: viewport shading
-    is rendered linear and output through sRGB, while the X-ray ActiveShade image gets
-    its own log / window-level mapping. Applying the sRGB path to a radiograph would
-    silently change its greyscale rendition.
+    Viewport shading only. The radiograph's own greyscale mapping lives with the Render
+    View, which is where radiographs are looked at; there is deliberately no second tone
+    path here to get out of step with it.
     """
 
     srgb_output: bool = setting(
@@ -208,24 +152,8 @@ class ColorSettings:
         label="sRGB output (shaded modes)",
         category="Viewport/Colour",
         tooltip="Render shading in linear space and convert to sRGB on output. "
-        "Never applied to the X-ray ActiveShade image.",
+        "Applies to the shaded preview only, never to a rendered radiograph.",
         invalidates="viewport",
-    )
-    xray_tone: str = setting(
-        "window_level",
-        choices=("linear", "log", "window_level"),
-        label="X-ray tone mapping",
-        category="Viewport/Colour",
-        tooltip="Greyscale mapping for the ActiveShade radiograph. Independent of the sRGB path.",
-        invalidates="viewport",
-        scene_overridable=True,
-    )
-    xray_invert: bool = setting(
-        True,
-        label="Invert X-ray (radiographic polarity)",
-        category="Viewport/Colour",
-        invalidates="viewport",
-        scene_overridable=True,
     )
 
 
@@ -633,9 +561,10 @@ class PerformanceSettings:
     )
     xray_preview_scale: float = setting(
         0.25, minimum=0.05, maximum=1.0, step=0.05, decimals=2,
-        label="ActiveShade preview scale",
+        label="Interactive render scale",
         category="Viewport/Performance",
-        tooltip="Interactive X-ray resolution as a fraction of the detector's pixel count.",
+        tooltip="Interactive X-ray render resolution, as a fraction of the detector's "
+        "pixel count, for the progressive preview in the Render View.",
     )
 
 
@@ -645,12 +574,14 @@ class VolumePreviewSettings:
 
     ``slices`` is the default deliberately: for placing anatomy relative to a source and
     a detector, three orthoslices with a clinical window are more informative and far
-    cheaper than a DVR, and they read instantly.
+    cheaper than a DVR, and they read instantly. DVR and iso-surface modes, and the
+    transfer-function settings that only they used, are not offered at all for the same
+    reason.
     """
 
     mode: str = setting(
         "slices",
-        choices=("bbox", "slices", "mip", "minip", "average", "dvr", "iso"),
+        choices=("bbox", "slices", "mip", "minip", "average"),
         label="Preview mode",
         category="Viewport/Volume",
         tooltip="How voxel volumes are drawn in the 3D viewport. Never a radiograph -- "
@@ -703,22 +634,6 @@ class VolumePreviewSettings:
         choices=("Custom", "Lung", "Mediastinum", "Bone", "Abdomen", "Brain", "Angio"),
         label="Window preset", category="Viewport/Volume",
         tier=Tier.SCENE, invalidates="viewport",
-    )
-    tf_preset: str = setting(
-        "CT-Lung",
-        choices=("CT-Bone", "CT-Lung", "CT-Soft", "CT-Angio", "CT-Skin", "Custom"),
-        label="Transfer function preset", category="Viewport/Volume",
-        tier=Tier.SCENE, invalidates="viewport",
-    )
-    transfer_function: list = setting(
-        [],
-        kind=Kind.LIST,
-        label="Transfer function",
-        category="Viewport/Volume",
-        tooltip="Piecewise-linear HU -> RGBA control points. Empty means use the preset.",
-        tier=Tier.SCENE,
-        widget="transfer_function",
-        invalidates="viewport",
     )
     opacity_scale: float = setting(
         1.0, minimum=0.01, maximum=20.0, step=0.05, decimals=2, logarithmic=True,

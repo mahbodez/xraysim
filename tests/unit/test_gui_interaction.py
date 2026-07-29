@@ -1,8 +1,8 @@
-"""GUI interaction tests: creation, drag-and-drop, hotkeys and ActiveShade framing.
+"""GUI interaction tests: creation, drag-and-drop, hotkeys and panel wiring.
 
 Marked ``gui`` because they need PySide6 and a display; run with ``-m gui``. They drive
 the real widgets rather than mocks, since the bugs these guard against (a hotkey wired to
-the wrong scope, a stretched ActiveShade blit) only exist in the wiring.
+the wrong scope, a panel that stops following the selection) only exist in the wiring.
 """
 
 from __future__ import annotations
@@ -22,9 +22,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from xraysim.core.nodes import MeshNode, VolumeNode
 from xraysim.gui import MATERIAL_MIME_TYPE
-from xraysim.gui.main_window import MainWindow, _default_scene
+from xraysim.gui.main_window import MainWindow
 from xraysim.gui.panels.material_editor import material_mime_data
-from xraysim.gui.viewport.gl_viewport import GLViewport
 
 pytestmark = pytest.mark.gui
 
@@ -505,47 +504,6 @@ class TestSelectionCycling:
         assert viewport._pick_next_id(QtCore.QPointF(120.0, 120.0)) == "a"
         assert viewport._pick_next_id(QtCore.QPointF(120.0, 120.0)) == "b"
         assert viewport._pick_next_id(QtCore.QPointF(170.0, 120.0)) == "x"
-
-
-class TestActiveShadeFraming:
-    """The blit must letterbox, never stretch (the detector is rarely square)."""
-
-    @pytest.fixture
-    def viewport(self, qapp: QtWidgets.QApplication) -> Iterator[GLViewport]:
-        view = GLViewport(_default_scene())
-        view.resize(1600, 800)
-        view.show()
-        qapp.processEvents()
-        yield view
-        view.close()
-
-    @pytest.mark.parametrize("size_mm", [(430.0, 350.0), (350.0, 430.0), (430.0, 430.0)])
-    def test_displayed_aspect_matches_the_detector(
-        self, viewport: GLViewport, size_mm: tuple[float, float]
-    ) -> None:
-        viewport.scene.detector_node.detector.geometry.size_mm = size_mm
-        scale_x, scale_y = viewport._xray_fit((512, 512))
-        widget_aspect = viewport.width() / viewport.height()
-        displayed = (scale_x / scale_y) * widget_aspect
-        assert displayed == pytest.approx(size_mm[0] / size_mm[1], rel=1e-9)
-        assert scale_x <= 1.0 and scale_y <= 1.0, "the image must fit inside the widget"
-
-    def test_picking_maps_the_widget_centre_to_the_image_centre(
-        self, viewport: GLViewport
-    ) -> None:
-        viewport.scene.detector_node.detector.geometry.size_mm = (430.0, 350.0)
-        viewport._xray_object_id = np.zeros((350, 430), dtype=np.int32)
-        centre = viewport._xray_pixel(
-            QtCore.QPointF(viewport.width() / 2, viewport.height() / 2)
-        )
-        assert centre == (175, 215)
-
-    def test_picking_outside_the_letterbox_returns_nothing(
-        self, viewport: GLViewport
-    ) -> None:
-        viewport.scene.detector_node.detector.geometry.size_mm = (430.0, 350.0)
-        viewport._xray_object_id = np.zeros((350, 430), dtype=np.int32)
-        assert viewport._xray_pixel(QtCore.QPointF(2.0, viewport.height() / 2)) is None
 
 
 class TestRenderTabPresets:

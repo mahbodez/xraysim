@@ -1,14 +1,15 @@
 """The 3D viewport (specification sections 10.1, 10.2, 10.5).
 
-``moderngl`` inside a ``QOpenGLWidget``. Three shading modes:
+``moderngl`` inside a ``QOpenGLWidget``. Rasterized preview shading only: Shaded, Flat,
+Edged Faces, Matcap and Wireframe. Section 0.4 permits a visible-light shading model here
+explicitly, because the viewport preview is *separate* from the X-ray renderer and nothing
+in it feeds the physics.
 
-* **Shaded** -- ordinary OpenGL lighting. Section 0.4 permits this explicitly: the
-  viewport preview is *separate* from the X-ray renderer and may use a visible-light
-  shading model. Nothing here feeds the physics.
-* **Wireframe / edged faces** -- F3 / F4.
-* **X-ray (ActiveShade)** -- the viewport switches its camera to the detector and displays
-  the output of the actual X-ray renderer at interactive resolution (section 10.5).
-  Objects stay selectable in this mode via the ``object_id`` AOV.
+The viewport deliberately does **not** display radiographs. An in-viewport "ActiveShade"
+mode existed and was removed: it showed the renderer's output through a second, private
+tone-mapping path that could and did drift out of step with the Render View's, so the same
+render looked like two different images depending on which panel you read it in. The
+Render View dock (F9) is the one place a radiograph is shown.
 
 Navigation follows the 3ds Max scheme of section 10.3, with Alt + LMB accepted as an
 alias for Alt + MMB because plenty of laptops and pens have no usable middle button.
@@ -82,31 +83,6 @@ out vec4 f_color;
 void main() { f_color = vec4(v_color, u_alpha); }
 """
 
-IMAGE_VERTEX = """
-#version 330
-uniform vec2 u_scale;
-in vec2 in_position;
-in vec2 in_uv;
-out vec2 v_uv;
-void main() {
-    v_uv = in_uv;
-    gl_Position = vec4(in_position * u_scale, 0.0, 1.0);
-}
-"""
-
-IMAGE_FRAGMENT = """
-#version 330
-uniform sampler2D u_image;
-uniform int u_invert;
-in vec2 v_uv;
-out vec4 f_color;
-void main() {
-    float v = texture(u_image, v_uv).r;
-    if (u_invert == 1) { v = 1.0 - v; }
-    f_color = vec4(v, v, v, 1.0);
-}
-"""
-
 GIZMO_OVERLAY_ALPHA = 0.30
 
 CLICK_SLOP_PX = 4.0
@@ -167,17 +143,15 @@ class _NodeState:
 
 
 class ShadingMode(enum.Enum):
-    """The three viewport shading *families* (section 10.2).
+    """The viewport shading *families* (section 10.2).
 
-    A coarser grouping than ``viewport.shading.mode``, which names six looks. What
-    distinguishes these three is the render path taken, not the appearance: rasterized,
-    rasterized-as-lines, and "the camera is the detector and this is the renderer's
-    output". Everything that has to branch on the path branches on this.
+    A coarser grouping than ``viewport.shading.mode``, which names five looks. What
+    distinguishes the two families is the render path taken, not the appearance: filled
+    triangles or lines. Everything that has to branch on the path branches on this.
     """
 
     SHADED = "Shaded"
     WIREFRAME = "Wireframe"
-    XRAY = "X-ray (ActiveShade)"
 
 
 SHADING_MODES: tuple[tuple[str, str], ...] = (
@@ -186,14 +160,10 @@ SHADING_MODES: tuple[tuple[str, str], ...] = (
     ("edged_faces", "Edged Faces"),
     ("matcap", "Matcap"),
     ("wireframe", "Wireframe"),
-    ("xray_activeshade", "X-ray (ActiveShade)"),
 )
 """``viewport.shading.mode`` values and their menu labels, in display order."""
 
-_MODE_FAMILY = {
-    "wireframe": ShadingMode.WIREFRAME,
-    "xray_activeshade": ShadingMode.XRAY,
-}
+_MODE_FAMILY = {"wireframe": ShadingMode.WIREFRAME}
 
 
 def shading_family(mode: str) -> ShadingMode:
@@ -259,7 +229,6 @@ class GLViewport(QOpenGLWidget):
         self._ctx: Any = None
         self._prog: Any = None
         self._flat: Any = None
-        self._image_prog: Any = None
         self._grid_prog: Any = None
         self._id_prog: Any = None
         self._outline_prog: Any = None
@@ -269,8 +238,6 @@ class GLViewport(QOpenGLWidget):
         self._id_cache: dict[str, Any] = {}
         self._grid_vao: Any = None
         self._screen_vao: dict[int, Any] = {}
-        self._image_texture: Any = None
-        self._image_vao: Any = None
         self._flag_texture: Any = None
         self.targets = ViewportTargets()
         self.capabilities: Any = None
@@ -293,9 +260,6 @@ class GLViewport(QOpenGLWidget):
         self._navigating_until = QtCore.QElapsedTimer()
         self._navigating_until.start()
         self._unsubscribe: list[Any] = []
-        self._xray_image: NDArray[np.float64] | None = None
-        self._xray_object_id: NDArray[np.int32] | None = None
-        self._xray_object_ids: list[str] = []
         self._gl_error: str | None = None
         self._qt_fbo: Any = None
         self.renderer_name: str = ""
@@ -352,12 +316,14 @@ class GLViewport(QOpenGLWidget):
         self._badge.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._badge.hide()
 
+        self._subscribe_to_settings()
+
     # ------------------------------------------------------------------ modes
     # Shading, grid visibility and X-ray polarity live in the settings store and *only*
     # there. They used to be plain attributes as well, which meant three sources of truth
     # for one piece of state: the toolbar combo wrote the attribute, Preferences wrote the
-    # setting, and whichever the renderer happened to read won. That is why choosing
-    # 'xray_activeshade' in Preferences did nothing at all.
+    # setting, and whichever the renderer happened to read won -- so a mode chosen in
+    # Preferences and a mode chosen on the toolbar could simply disagree.
     @property
     def shading_mode(self) -> str:
         """The active ``viewport.shading.mode`` value."""
@@ -376,14 +342,13 @@ class GLViewport(QOpenGLWidget):
 
     @shading.setter
     def shading(self, family: ShadingMode) -> None:
-        # Setting the family keeps the current look where it can: switching to Shaded from
-        # X-ray should not silently discard a Matcap or Flat choice made earlier.
+        # Setting the family keeps the current look where it can: leaving Wireframe
+        # should not silently discard a Matcap or Flat choice made earlier.
         if family is shading_family(self.shading_mode):
             return
-        self.shading_mode = {
-            ShadingMode.WIREFRAME: "wireframe",
-            ShadingMode.XRAY: "xray_activeshade",
-        }.get(family, "shaded")
+        self.shading_mode = (
+            "wireframe" if family is ShadingMode.WIREFRAME else "shaded"
+        )
 
     @property
     def edged_faces(self) -> bool:
@@ -407,17 +372,6 @@ class GLViewport(QOpenGLWidget):
         from xraysim.core.settings import settings
 
         settings().set("viewport.grid.visible", bool(on))
-
-    @property
-    def xray_invert(self) -> bool:
-        """Radiographic polarity of the ActiveShade image."""
-        return bool(self.config.color.xray_invert)
-
-    @xray_invert.setter
-    def xray_invert(self, invert: bool) -> None:
-        from xraysim.core.settings import settings
-
-        settings().set("viewport.color.xray_invert", bool(invert))
 
     @property
     def gizmo_mode(self) -> str:
@@ -547,9 +501,6 @@ class GLViewport(QOpenGLWidget):
             self._flat = self._ctx.program(
                 vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT
             )
-            self._image_prog = self._ctx.program(
-                vertex_shader=IMAGE_VERTEX, fragment_shader=IMAGE_FRAGMENT
-            )
             self._grid_prog = self._ctx.program(
                 vertex_shader=GRID_VERTEX, fragment_shader=GRID_FRAGMENT
             )
@@ -566,8 +517,6 @@ class GLViewport(QOpenGLWidget):
                 vertex_shader=SCREEN_VERTEX, fragment_shader=BACKGROUND_FRAGMENT
             )
             self._build_grid()
-            self._build_image_quad()
-            self._subscribe_to_settings()
         except Exception as exc:
             self._ctx = None
             self._gl_error = str(exc)
@@ -785,24 +734,36 @@ class GLViewport(QOpenGLWidget):
         policy = str(self.config.camera.focal_point)
         if policy == "fixed":
             return
+        point: NDArray[np.float64] | None = None
         if policy == "selection":
             nodes = self.selected_nodes()
             if nodes:
                 bounds = [n.bounds_world() for n in nodes]
-                lo = np.min([b[0] for b in bounds], axis=0)
-                hi = np.max([b[1] for b in bounds], axis=0)
-                self.camera.target = (np.asarray(lo) + np.asarray(hi)) * 0.5
-            return
-        if policy == "cursor":
+                point = (
+                    np.min([b[0] for b in bounds], axis=0)
+                    + np.max([b[1] for b in bounds], axis=0)
+                ) * 0.5
+        elif policy == "cursor":
             node = self.scene.get(self._pick_id(pos) or "")
             if node is not None:
                 lo, hi = node.bounds_world()
-                self.camera.target = (np.asarray(lo) + np.asarray(hi)) * 0.5
-            return
-        self.camera.target = np.asarray(self.scene.center(), dtype=np.float64)
+                point = (np.asarray(lo) + np.asarray(hi)) * 0.5
+        else:
+            point = np.asarray(self.scene.center(), dtype=np.float64)
+        # A policy that found nothing -- an empty selection, a click on the background --
+        # leaves the target alone rather than snapping to the origin.
+        if point is not None:
+            self.camera.retarget(point)
 
     def _subscribe_to_settings(self) -> None:
-        """Repaint when any ``viewport.*`` setting changes -- no polling (section 5.5)."""
+        """Repaint when any ``viewport.*`` setting changes -- no polling (section 5.5).
+
+        Subscribed from ``__init__`` rather than from ``initializeGL``. Qt only calls
+        ``initializeGL`` when the widget is first *shown*, so hanging the subscription off
+        it meant the cached config went stale the moment anything changed a setting before
+        the first paint -- or at all, on a machine where GL failed to initialise. The
+        subscription costs nothing without a context; the repaint it schedules is a no-op.
+        """
         from xraysim.core.settings import settings
 
         def _on_change(_event: Any) -> None:
@@ -819,16 +780,6 @@ class GLViewport(QOpenGLWidget):
         vbo = self._ctx.buffer(quad.tobytes())
         self._grid_vao = self._ctx.vertex_array(
             self._grid_prog, [(vbo, "2f", "in_position")]
-        )
-
-    def _build_image_quad(self) -> None:
-        """Full-screen quad for the X-ray (ActiveShade) mode."""
-        quad = np.array(
-            [-1, -1, 0, 1,  1, -1, 1, 1,  -1, 1, 0, 0,  1, 1, 1, 0], dtype=np.float32
-        )
-        vbo = self._ctx.buffer(quad.tobytes())
-        self._image_vao = self._ctx.vertex_array(
-            self._image_prog, [(vbo, "2f 2f", "in_position", "in_uv")]
         )
 
     def _mesh_buffers(self, node: MeshNode) -> tuple[Any, Any]:
@@ -919,13 +870,6 @@ class GLViewport(QOpenGLWidget):
         # simply black -- with no error anywhere, because nothing actually failed.
         if self._qt_fbo is None:
             self._qt_fbo = self._ctx.detect_framebuffer(self.defaultFramebufferObject())
-
-        if self.shading is ShadingMode.XRAY:
-            self._qt_fbo.use()
-            self._ctx.clear(0.16, 0.16, 0.17, 1.0)
-            self._draw_xray()
-            self._draw_overlays(self.width() / max(self.height(), 1))
-            return
 
         try:
             self._paint_offscreen()
@@ -1063,18 +1007,22 @@ class GLViewport(QOpenGLWidget):
         return self._navigation is not None or self.gizmo.dragging
 
     def _render_scale(self, config: Any, interactive: bool) -> float:
-        """Supersampling factor, downgraded while navigating if configured."""
+        """Render resolution factor, downgraded while navigating if configured.
+
+        Only ever <= 1. Supersampling above 1 was offered as an "SSAA" mode and is gone:
+        it duplicated this same mechanism in the opposite direction, for a framebuffer
+        several times the size, while MSAA already resolves the geometry edges it was
+        being asked to fix.
+        """
         if interactive and config.aa.interactive_downgrade:
             return float(config.performance.interactive_render_scale)
-        if config.aa.mode == "ssaa":
-            return float(config.aa.render_scale)
         return 1.0
 
     def _requested_samples(self, config: Any, interactive: bool) -> int:
         """MSAA sample count, clamped to what the driver reports (section 1.2)."""
         if interactive and config.aa.interactive_downgrade:
             return 1
-        if config.aa.mode not in ("msaa", "msaa+fxaa"):
+        if config.aa.mode != "msaa":
             return 1
         requested = int(config.aa.msaa_samples)
         if self.capabilities is None:
@@ -1202,13 +1150,9 @@ class GLViewport(QOpenGLWidget):
             return
         self._ctx.disable(moderngl.DEPTH_TEST)
         self.targets.resolved_texture.use(0)
-        _set(
-            self._resolve_prog,
-            color=0,
-            texel=(1.0 / size[0], 1.0 / size[1]),
-            fxaa=1 if config.aa.mode in ("fxaa", "msaa+fxaa") else 0,
-        )
+        _set(self._resolve_prog, color=0)
         self._screen_quad(self._resolve_prog).render(mode=5)
+        _ = config, size
         self._ctx.enable(moderngl.DEPTH_TEST)
 
     def _flags_for(self, node_ids: list[str]) -> Any:
@@ -1690,107 +1634,6 @@ class GLViewport(QOpenGLWidget):
     def gl_available(self) -> bool:
         """True when a GL context was created successfully."""
         return self._ctx is not None
-
-    # ------------------------------------------------------------------ ActiveShade
-    def set_xray_image(
-        self,
-        image: NDArray[np.float64],
-        object_id: NDArray[np.int32] | None = None,
-        object_ids: list[str] | None = None,
-    ) -> None:
-        """Supply the latest X-ray render for ActiveShade mode.
-
-        The ``object_id`` AOV comes along so clicking in X-ray mode selects the object
-        the ray actually hit rather than whatever bounding box the preview camera
-        happens to line up with (section 10.5).
-        """
-        self._xray_image = np.asarray(image, dtype=np.float64)
-        self._xray_object_id = None if object_id is None else np.asarray(object_id)
-        self._xray_object_ids = list(object_ids or [])
-        if self.shading is ShadingMode.XRAY:
-            self.update()
-
-    def _xray_fit(self, image_shape: tuple[int, int]) -> tuple[float, float]:
-        """Scale factors that letterbox the render into the widget without distortion.
-
-        The detector's *physical* aspect ratio is used where it is known, so a panel with
-        non-square pixels still displays with the right proportions.
-        """
-        height, width = image_shape
-        image_aspect = width / max(height, 1)
-        node = self.scene.detector_node
-        if node is not None and node.detector is not None:
-            size = node.detector.size_mm
-            if size[1] > 0:
-                image_aspect = float(size[0]) / float(size[1])
-        widget_aspect = self.width() / max(self.height(), 1)
-        if image_aspect >= widget_aspect:
-            return 1.0, widget_aspect / image_aspect
-        return image_aspect / widget_aspect, 1.0
-
-    @staticmethod
-    def tone_map(image: NDArray[np.float64], tone: str) -> NDArray[np.float32]:
-        """Greyscale mapping for the ActiveShade radiograph (``viewport.color.xray_tone``).
-
-        Deliberately separate from the sRGB path used for shaded geometry. Applying a
-        display gamma to a radiograph silently changes its greyscale rendition, which is
-        the one thing a radiograph is for (section 1.5).
-
-        * ``linear`` -- full range, min to max. Faithful, and easily flattened to nothing
-          by a single saturated pixel behind a metal implant.
-        * ``log`` -- log of transmission, the classical film response. Compresses the
-          bright unattenuated field and opens up the dense anatomy.
-        * ``window_level`` -- an automatic window from robust percentiles, so one bright
-          or one dark outlier cannot set the range. The default, for that reason.
-        """
-        img = np.asarray(image, dtype=np.float64)
-        if img.size == 0:
-            return img.astype(np.float32)
-        if tone == "log":
-            # Transmission is positive but can underflow to zero behind dense metal.
-            img = np.log1p(np.maximum(img, 0.0) / max(float(np.median(img)), 1e-9))
-        sample = img[::4, ::4] if img.size > 65536 else img
-        if tone == "window_level":
-            lo, hi = (float(v) for v in np.percentile(sample, [0.5, 99.5]))
-        else:
-            lo, hi = float(sample.min()), float(sample.max())
-        return np.clip((img - lo) / max(hi - lo, 1e-12), 0.0, 1.0).astype(np.float32)
-
-    def _draw_xray(self) -> None:
-        """Blit the X-ray render as an aspect-correct textured quad."""
-        if self._xray_image is None or self._ctx is None:
-            return
-        normalised = self.tone_map(self._xray_image, self.config.color.xray_tone)
-        h, w = normalised.shape
-
-        if self._image_texture is None or self._image_texture.size != (w, h):
-            if self._image_texture is not None:
-                self._image_texture.release()
-            self._image_texture = self._ctx.texture((w, h), 1, dtype="f4")
-            self._image_texture.filter = (0x2601, 0x2601)  # GL_LINEAR
-        self._image_texture.write(np.ascontiguousarray(normalised).tobytes())
-        self._image_texture.use(0)
-        _set(
-            self._image_prog,
-            image=0,
-            scale=self._xray_fit(normalised.shape),
-            invert=1 if self.xray_invert else 0,
-        )
-        self._image_vao.render(mode=5)  # GL_TRIANGLE_STRIP
-
-    def _xray_pixel(self, pos: QtCore.QPointF) -> tuple[int, int] | None:
-        """Widget position to a pixel in the displayed render, or ``None`` if outside."""
-        if self._xray_object_id is None:
-            return None
-        height, width = self._xray_object_id.shape
-        scale_x, scale_y = self._xray_fit((height, width))
-        ndc_x = (2.0 * pos.x() / max(self.width(), 1) - 1.0) / scale_x
-        ndc_y = (1.0 - 2.0 * pos.y() / max(self.height(), 1)) / scale_y
-        if abs(ndc_x) > 1.0 or abs(ndc_y) > 1.0:
-            return None
-        col = int((ndc_x + 1.0) * 0.5 * width)
-        row = int((1.0 - ndc_y) * 0.5 * height)
-        return min(max(row, 0), height - 1), min(max(col, 0), width - 1)
 
     # ------------------------------------------------------------------ input
     def _ndc(self, pos: QtCore.QPointF) -> tuple[float, float]:
@@ -2500,14 +2343,10 @@ class GLViewport(QOpenGLWidget):
     def _pick_ids(self, pos: QtCore.QPointF) -> list[str]:
         """All nodes under the cursor, ordered nearest -> farthest.
 
-        In X-ray mode this reads the ``object_id`` AOV, which is exact. Otherwise it is
-        a CPU ray-AABB test against world bounds: fast, dependency-free and precise
-        enough for selection in a preview.
+        A CPU ray-AABB test against world bounds: fast, dependency-free and precise
+        enough for selection in a preview. The exact per-pixel answer is available from
+        the object-ID buffer, which is what hover highlighting reads.
         """
-        if self.shading is ShadingMode.XRAY:
-            node_id = self._pick_xray(pos)
-            return [node_id] if node_id else []
-
         aspect = self.width() / max(self.height(), 1)
         origin, direction = self.camera.ray_through_ndc(self._ndc(pos), aspect)
 
@@ -2560,12 +2399,3 @@ class GLViewport(QOpenGLWidget):
         hits = self._pick_ids(pos)
         return hits[0] if hits else None
 
-    def _pick_xray(self, pos: QtCore.QPointF) -> str | None:
-        """Selection in ActiveShade mode, from the ``object_id`` AOV (section 10.5)."""
-        pixel = self._xray_pixel(pos)
-        if pixel is None or self._xray_object_id is None:
-            return None
-        index = int(self._xray_object_id[pixel])
-        if 0 <= index < len(self._xray_object_ids):
-            return self._xray_object_ids[index]
-        return None

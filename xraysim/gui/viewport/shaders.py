@@ -322,35 +322,15 @@ void main() {
 RESOLVE_FRAGMENT = """
 #version 330
 uniform sampler2D u_color;
-uniform vec2 u_texel;
-uniform int u_fxaa;
 in vec2 v_uv;
 out vec4 f_color;
 
-// FXAA-style luma edge blend. Cheap, and the only thing that helps at all in the modes
-// where MSAA cannot (it operates on the resolved image, not on geometry).
-float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
-
-void main() {
-    vec3 c = texture(u_color, v_uv).rgb;
-    if (u_fxaa == 0) { f_color = vec4(c, 1.0); return; }
-
-    float m = luma(c);
-    float n = luma(texture(u_color, v_uv + vec2(0.0, u_texel.y)).rgb);
-    float s = luma(texture(u_color, v_uv - vec2(0.0, u_texel.y)).rgb);
-    float e = luma(texture(u_color, v_uv + vec2(u_texel.x, 0.0)).rgb);
-    float w = luma(texture(u_color, v_uv - vec2(u_texel.x, 0.0)).rgb);
-    float lo = min(m, min(min(n, s), min(e, w)));
-    float hi = max(m, max(max(n, s), max(e, w)));
-    if (hi - lo < 0.06) { f_color = vec4(c, 1.0); return; }
-
-    vec2 dir = normalize(vec2(-((n + s) - 2.0 * m), ((e + w) - 2.0 * m)) + 1e-6);
-    vec3 blur = 0.5 * (
-        texture(u_color, v_uv + dir * u_texel * 0.5).rgb +
-        texture(u_color, v_uv - dir * u_texel * 0.5).rgb
-    );
-    f_color = vec4(mix(c, blur, 0.6), 1.0);
-}
+// A plain blit of the resolved colour to the widget. There used to be an FXAA branch
+// here; it is gone. FXAA works on luminance edges in the final image, and this viewport
+// is largely made of thin high-contrast lines -- the analytic grid, wireframes, gizmo
+// axes, beam helpers, selection outlines -- which is exactly what it blurs. MSAA resolves
+// the geometry edges it is meant to, and the lines stay sharp.
+void main() { f_color = vec4(texture(u_color, v_uv).rgb, 1.0); }
 """
 
 BACKGROUND_FRAGMENT = """

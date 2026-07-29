@@ -38,8 +38,6 @@ DEFERRED: dict[str, str] = {
     "viewport.volume.window": "P6",
     "viewport.volume.level": "P6",
     "viewport.volume.wl_preset": "P6",
-    "viewport.volume.tf_preset": "P6",
-    "viewport.volume.transfer_function": "P6",
     "viewport.volume.opacity_scale": "P6",
     "viewport.volume.gradient_shading": "P6",
     "viewport.volume.light_direction": "P6",
@@ -53,7 +51,6 @@ DEFERRED: dict[str, str] = {
     "viewport.volume.slice_z_position": "P6",
     "viewport.volume.show_slice_frames": "P6",
     "viewport.volume.show_orientation_labels": "P6",
-    "viewport.aa.max_accum_samples": "P6 -- temporal accumulation for the ray-cast modes",
     "viewport.performance.volume_lod": "P6",
     # P7 -- drag-and-drop import (spec v2 section 6).
     "import.drop_placement": "P7",
@@ -69,9 +66,6 @@ DEFERRED: dict[str, str] = {
     "import.volume_preview_downsample": "P7",
     "import.default_priority": "P7",
     # Features that do not exist yet at all.
-    "viewport.shading.ssao_enabled": "screen-space ambient occlusion pass",
-    "viewport.shading.ssao_radius": "screen-space ambient occlusion pass",
-    "viewport.shading.ssao_intensity": "screen-space ambient occlusion pass",
     "viewport.selection.frozen_color": "object freeze / reference display",
     "viewport.performance.target_fps": "adaptive quality loop",
     "viewport.performance.vsync": "swap-interval control at startup",

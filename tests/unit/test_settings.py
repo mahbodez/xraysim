@@ -82,9 +82,8 @@ class TestSchema:
         for path in (
             "viewport.aa.mode",
             "viewport.aa.msaa_samples",
-            "viewport.aa.render_scale",
             "viewport.aa.interactive_downgrade",
-            "viewport.aa.max_accum_samples",
+            "viewport.performance.interactive_render_scale",
             "viewport.selection.outline_style",
             "viewport.selection.show_occluded_outline",
             "viewport.helpers.show_pivots",
@@ -114,18 +113,20 @@ class TestPrecedence:
     """Section 5.4, in order: defaults < user < scene < env < CLI < runtime."""
 
     def test_layers_win_in_declared_order(self, store: SettingsStore) -> None:
-        path = "viewport.aa.mode"
-        assert store.get(path) == "msaa"
-        store.set(path, "fxaa", layer=Layer.USER)
-        assert store.get(path) == "fxaa"
-        store.set(path, "ssaa", layer=Layer.SCENE)
-        assert store.get(path) == "ssaa"
-        store.set(path, "off", layer=Layer.ENV)
-        assert store.get(path) == "off"
-        store.set(path, "msaa+fxaa", layer=Layer.CLI)
-        assert store.get(path) == "msaa+fxaa"
-        store.set(path, "msaa", layer=Layer.RUNTIME)
-        assert store.get(path) == "msaa"
+        # shading.mode rather than aa.mode: this needs one distinct value per layer, and
+        # aa.mode is down to two choices now that only MSAA is offered.
+        path = "viewport.shading.mode"
+        assert store.get(path) == "shaded"
+        store.set(path, "flat", layer=Layer.USER)
+        assert store.get(path) == "flat"
+        store.set(path, "matcap", layer=Layer.SCENE)
+        assert store.get(path) == "matcap"
+        store.set(path, "wireframe", layer=Layer.ENV)
+        assert store.get(path) == "wireframe"
+        store.set(path, "edged_faces", layer=Layer.CLI)
+        assert store.get(path) == "edged_faces"
+        store.set(path, "shaded", layer=Layer.RUNTIME)
+        assert store.get(path) == "shaded"
         assert store.source_layer(path) is Layer.RUNTIME
 
     def test_unset_falls_back_to_the_layer_below(self, store: SettingsStore) -> None:
@@ -157,15 +158,17 @@ class TestPrecedence:
         self, store: SettingsStore
     ) -> None:
         assert path_to_env_var("viewport.aa.mode") == "XRAYSIM_VIEWPORT__AA__MODE"
-        found = env_overrides(store.specs, {"XRAYSIM_VIEWPORT__AA__MODE": "fxaa", "PATH": "x"})
-        assert found == {"viewport.aa.mode": "fxaa"}
+        found = env_overrides(store.specs, {"XRAYSIM_VIEWPORT__AA__MODE": "off", "PATH": "x"})
+        assert found == {"viewport.aa.mode": "off"}
         store.apply_env({"XRAYSIM_VIEWPORT__AA__MSAA_SAMPLES": "8"})
         assert store.get("viewport.aa.msaa_samples") == 8
 
     def test_cli_overrides_parse_path_equals_value(self, store: SettingsStore) -> None:
-        store.apply_cli(["viewport.aa.mode=ssaa", "viewport.aa.render_scale=1.5"])
-        assert store.get("viewport.aa.mode") == "ssaa"
-        assert store.get("viewport.aa.render_scale") == 1.5
+        store.apply_cli(
+            ["viewport.aa.mode=off", "viewport.performance.interactive_render_scale=0.4"]
+        )
+        assert store.get("viewport.aa.mode") == "off"
+        assert store.get("viewport.performance.interactive_render_scale") == 0.4
         with pytest.raises(SettingsError):
             store.apply_cli(["nonsense"])
 
@@ -177,8 +180,8 @@ class TestCoercion:
         """A file from a newer build, or a driver with fewer samples, must still load."""
         store.set("viewport.aa.msaa_samples", 64)
         assert store.get("viewport.aa.msaa_samples") == 16
-        store.set("viewport.aa.render_scale", 0.1)
-        assert store.get("viewport.aa.render_scale") == 0.5
+        store.set("viewport.performance.interactive_render_scale", 0.01)
+        assert store.get("viewport.performance.interactive_render_scale") == 0.1
 
     def test_bools_accept_the_usual_text_forms(self, store: SettingsStore) -> None:
         for text, expected in (("true", True), ("0", False), ("yes", True), ("off", False)):
@@ -207,7 +210,7 @@ class TestChangePropagation:
     def test_glob_subscription_receives_matching_paths(self, store: SettingsStore) -> None:
         seen: list[str] = []
         store.subscribe("viewport.aa.*", lambda e: seen.append(e.path))
-        store.set("viewport.aa.mode", "fxaa")
+        store.set("viewport.aa.mode", "off")
         store.set("viewport.grid.visible", False)
         assert seen == ["viewport.aa.mode"]
 
@@ -230,17 +233,18 @@ class TestChangePropagation:
         events = []
         store.subscribe("viewport.aa.mode", events.append)
         with store.batch():
-            store.set("viewport.aa.mode", "fxaa")
-            store.set("viewport.aa.mode", "ssaa")
+            store.set("viewport.aa.mode", "off")
+            store.set("viewport.aa.mode", "msaa")
+            store.set("viewport.aa.mode", "off")
         assert len(events) == 1
         assert events[0].previous == "msaa"
-        assert events[0].value == "ssaa"
+        assert events[0].value == "off"
 
     def test_unsubscribe_detaches(self, store: SettingsStore) -> None:
         seen: list[str] = []
         off = store.subscribe("*", lambda e: seen.append(e.path))
         off()
-        store.set("viewport.aa.mode", "fxaa")
+        store.set("viewport.aa.mode", "off")
         assert seen == []
 
     def test_a_broken_listener_cannot_abort_the_write(self, store: SettingsStore) -> None:
@@ -248,8 +252,8 @@ class TestChangePropagation:
             raise RuntimeError("panel already destroyed")
 
         store.subscribe("*", explode)
-        store.set("viewport.aa.mode", "fxaa")
-        assert store.get("viewport.aa.mode") == "fxaa"
+        store.set("viewport.aa.mode", "off")
+        assert store.get("viewport.aa.mode") == "off"
 
 
 class TestInvalidation:
@@ -304,10 +308,10 @@ class TestStorage:
         self, store: SettingsStore, tmp_path: Path
     ) -> None:
         path = tmp_path / "preferences.json"
-        store.set("viewport.aa.mode", "fxaa", layer=Layer.USER)
+        store.set("viewport.aa.mode", "off", layer=Layer.USER)
         save_preferences(store, path)
         data = json.loads(path.read_text(encoding="utf-8"))
-        assert data["viewport"]["aa"]["mode"] == "fxaa"
+        assert data["viewport"]["aa"]["mode"] == "off"
         assert "grid" not in data["viewport"]
         assert data["schema_version"] == CONFIG_SCHEMA_VERSION
 
@@ -331,14 +335,14 @@ class TestStorage:
             json.dumps(
                 {
                     "schema_version": CONFIG_SCHEMA_VERSION,
-                    "viewport": {"aa": {"mode": "fxaa", "from_the_future": 3}},
+                    "viewport": {"aa": {"mode": "off", "from_the_future": 3}},
                     "brand_new_group": {"thing": True},
                 }
             ),
             encoding="utf-8",
         )
         load_preferences(store, path)
-        assert store.get("viewport.aa.mode") == "fxaa"
+        assert store.get("viewport.aa.mode") == "off"
         save_preferences(store, path)
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data["viewport"]["aa"]["from_the_future"] == 3
@@ -372,7 +376,7 @@ class TestStorage:
 
         def bump(data: dict) -> dict:
             aa = data.setdefault("viewport", {}).setdefault("aa", {})
-            aa["mode"] = {"antialias": "msaa+fxaa"}.get(aa.pop("antialias", ""), aa.get("mode"))
+            aa["mode"] = {"antialias": "msaa"}.get(aa.pop("antialias", ""), aa.get("mode"))
             return data
 
         monkeypatch.setattr(
@@ -391,8 +395,8 @@ class TestStorage:
     def test_scene_settings_layer_is_cleared_between_scenes(
         self, store: SettingsStore
     ) -> None:
-        scene_settings_from_dict(store, {"viewport": {"aa": {"mode": "ssaa"}}})
-        assert store.get("viewport.aa.mode") == "ssaa"
+        scene_settings_from_dict(store, {"viewport": {"aa": {"mode": "off"}}})
+        assert store.get("viewport.aa.mode") == "off"
         scene_settings_from_dict(store, {})
         assert store.get("viewport.aa.mode") == "msaa"
 
@@ -428,7 +432,7 @@ class TestTiers:
         from xraysim.core.settings.storage import load_session, save_session
 
         store.set("session.last_mesh_dir", str(tmp_path), layer=Layer.USER)
-        store.set("viewport.aa.mode", "fxaa", layer=Layer.USER)
+        store.set("viewport.aa.mode", "off", layer=Layer.USER)
         session_file = tmp_path / "session.json"
         save_session(store, session_file)
         data = json.loads(session_file.read_text(encoding="utf-8"))

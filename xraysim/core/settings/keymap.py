@@ -120,7 +120,6 @@ ACTIONS: dict[str, KeyAction] = {
         _a("volume.mode_iso", "Volume preview: isosurface", "Volume", "Ctrl+4"),
         # ---- render ----
         _a("render.now", "Render now", "Render", "F9"),
-        _a("render.activeshade", "Toggle ActiveShade", "Render", "F10"),
     )
 }
 
