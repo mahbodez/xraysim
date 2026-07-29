@@ -110,6 +110,9 @@ Qt's paint engine swaps the source factor to ``GL_ONE`` because it composites
 *premultiplied* alpha, and leaves it that way. See :meth:`GLViewport._restore_gl_state`.
 """
 
+GL_TEXTURE0 = 0x84C0
+"""The texture unit Qt's paint engine samples. See :meth:`GLViewport._select_texture_unit_0`."""
+
 TEXT_IMAGE_PAD_PX = 1.0
 """Logical-pixel guard band around a rasterized text run.
 
@@ -715,6 +718,7 @@ class GLViewport(QOpenGLWidget):
         font = self.font()
         font.setPointSizeF(max(font.pointSizeF() - 1.0, 7.0))
 
+        self._select_texture_unit_0()
         painter = QtGui.QPainter(self)
         try:
             if labels or orientation:
@@ -748,6 +752,27 @@ class GLViewport(QOpenGLWidget):
                 painter.drawImage(QtCore.QPointF(8.0, 34.0), _stats_image(stats, font, ratio))
         finally:
             painter.end()
+
+    @staticmethod
+    def _select_texture_unit_0() -> None:
+        """Make texture unit 0 current before handing the context to Qt's paint engine.
+
+        Qt binds the texture it is about to draw to whatever unit is *active*, but its
+        shader samples unit 0. Those are the same thing only if unit 0 is active, and after
+        the outline pass it is not: that pass's last bind is the flag texture on unit 1
+        (``_flags_for(...).use(1)``), and moderngl leaves the unit selected. So on any frame
+        carrying a hover or a selection, Qt uploaded each overlay to unit 1 and then
+        sampled the object-ID texture in its place -- and every text overlay came out as a
+        solid black rectangle, panel, glyphs and all.
+
+        It cannot be folded into :meth:`_restore_gl_state`, which runs at the *top* of the
+        frame: the outline pass runs after it and clobbers the unit again before the
+        painter is constructed. Same family of trap, different point in the frame.
+        """
+        context = QtGui.QOpenGLContext.currentContext()
+        if context is None:  # pragma: no cover - no current context during teardown
+            return
+        context.functions().glActiveTexture(GL_TEXTURE0)
 
     @staticmethod
     def _blit_text(
