@@ -883,3 +883,121 @@ class TestOverlayDoesNotDisturbGLState:
         assert np.array_equal(after[region], before[region]), (
             "disabling the statistics overlay did not restore the rendered image"
         )
+
+
+class TestOverlayTextIsLegible:
+    """Regression: the viewport's text overlays came out as unreadable speckle.
+
+    ``QPainter.drawText`` on the viewport goes through Qt's OpenGL glyph cache, and on at
+    least one driver that cache returns eroded glyphs -- strokes broken up into scattered
+    pixels, which at the 8 pt these overlays use is illegible. It is specifically the glyph
+    path: ``drawImage`` through the *same* GL paint engine is pixel-exact, and none of the
+    GL state the viewport owns (blend factors, multisampling, unpack alignment) changes the
+    outcome. So the text is rasterized by the raster paint engine and blitted.
+
+    These assertions are on the rasterized images rather than on the widget, so they need
+    no GL context and run anywhere -- which is the point, since the GL-dependent overlay
+    test above cannot run offscreen at all.
+    """
+
+    @staticmethod
+    def _coverage(image: QtGui.QImage, color: QtGui.QColor) -> int:
+        """How many pixels carry the ink colour, at any anti-aliased strength."""
+        rgb = image.convertToFormat(QtGui.QImage.Format.Format_ARGB32)
+        raw = np.frombuffer(rgb.constBits(), np.uint8)
+        pixels = raw.reshape(rgb.height(), rgb.bytesPerLine() // 4, 4)[:, : rgb.width()]
+        # BGRA in memory; a pixel counts when it has moved at least a third of the way
+        # from the background towards the ink colour in the ink's strongest channel.
+        channel = int(np.argmax([color.blue(), color.green(), color.red()]))
+        return int(
+            (pixels[..., channel] > max(color.blue(), color.green(), color.red()) // 3).sum()
+        )
+
+    def test_a_text_run_rasterizes_to_readable_ink(self, qapp: QtWidgets.QApplication) -> None:
+        from xraysim.gui.viewport.gl_viewport import TEXT_IMAGE_PAD_PX, _text_image
+
+        font = QtGui.QFont()
+        font.setPointSizeF(8.0)
+        color = QtGui.QColor("#7fd4ff")
+        image, offset = _text_image("R", font, color, 1.0)
+
+        metrics = QtGui.QFontMetricsF(font)
+        # Sized to the run's layout, not to a glyph-outline bound: an outline bound is
+        # allowed to be the invalid sentinel (origin 100000, 100000), and using it as a
+        # blit offset put the label a hundred thousand pixels off screen with no error.
+        assert image.width() >= metrics.horizontalAdvance("R")
+        assert image.height() >= metrics.height()
+
+        # The offset is from the *baseline* to the image's top-left, so blitting at
+        # ``baseline + offset`` puts the run exactly where a ``drawText`` at ``baseline``
+        # would have: up by the ascent, and left by the guard band.
+        assert offset.x() == pytest.approx(-TEXT_IMAGE_PAD_PX)
+        assert offset.y() == pytest.approx(-(TEXT_IMAGE_PAD_PX + metrics.ascent()))
+
+        # The regression itself: strokes reduced to scattered pixels. Rather than pick a
+        # coverage fraction out of the air, compare against the same glyph drawn by the
+        # raster engine into a deliberately oversized image -- room enough that nothing can
+        # be clipped. ``_text_image`` is that same raster render, so it must not lose a
+        # pixel of ink to its own sizing, padding or premultiplied format. An undersized
+        # image or a wrong offset shows up here as missing ink, which is exactly how the
+        # invalid-sentinel bug above presented.
+        roomy = QtGui.QImage(
+            image.width() * 4, image.height() * 4, QtGui.QImage.Format.Format_ARGB32_Premultiplied
+        )
+        roomy.fill(QtCore.Qt.GlobalColor.transparent)
+        reference = QtGui.QPainter(roomy)
+        reference.setFont(font)
+        reference.setPen(color)
+        # An integer baseline in both, so the two rasterizations are directly comparable
+        # rather than differing by a sub-pixel positioning of the glyph.
+        reference.drawText(QtCore.QPointF(image.width(), image.height()), "R")
+        reference.end()
+
+        assert self._coverage(image, color) == self._coverage(roomy, color), (
+            "the rasterized run does not carry the same ink as a plain raster drawText; "
+            "the glyph is being clipped or eroded"
+        )
+
+    def test_the_statistics_box_is_sized_to_its_lines_and_holds_text(
+        self, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.gui.viewport.gl_viewport import _stats_image
+
+        font = QtGui.QFont()
+        font.setPointSizeF(8.0)
+        lines = ["frame        1.44 ms  (CPU submit)", "raster       1.00 ms", "MSAA         4x"]
+        image = _stats_image(lines, font, 1.0)
+
+        metrics = QtGui.QFontMetricsF(font)
+        assert image.width() >= metrics.horizontalAdvance(lines[0])
+        assert image.height() >= metrics.height() * len(lines)
+
+        # Every line must have put ink on the panel, not just the first.
+        rgb = image.convertToFormat(QtGui.QImage.Format.Format_ARGB32)
+        raw = np.frombuffer(rgb.constBits(), np.uint8)
+        pixels = raw.reshape(rgb.height(), rgb.bytesPerLine() // 4, 4)[:, : rgb.width()]
+        # Text is #c9d3de on a (16, 18, 20) panel, so bright pixels are text.
+        bright = pixels[..., 2] > 100
+        rows = np.flatnonzero(bright.any(axis=1))
+        assert bright.sum() > 100, "the statistics box came out with almost no text in it"
+        assert rows.max() - rows.min() > metrics.height() * (len(lines) - 1) * 0.5, (
+            "text is confined to one band; later lines were not drawn"
+        )
+
+    def test_a_hidpi_overlay_is_rasterized_at_device_resolution(
+        self, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.gui.viewport.gl_viewport import _stats_image
+
+        font = QtGui.QFont()
+        font.setPointSizeF(8.0)
+        lines = ["frame        1.44 ms"]
+        one_x = _stats_image(lines, font, 1.0)
+        two_x = _stats_image(lines, font, 2.0)
+
+        # Twice the device pixels for the same logical size: the glyphs are rasterized at
+        # the display's real resolution rather than blown up from a 1x bitmap.
+        assert two_x.width() >= one_x.width() * 2 - 2
+        assert two_x.height() >= one_x.height() * 2 - 2
+        assert two_x.devicePixelRatio() == 2.0
+        assert abs(two_x.width() / two_x.devicePixelRatio() - one_x.width()) <= 2

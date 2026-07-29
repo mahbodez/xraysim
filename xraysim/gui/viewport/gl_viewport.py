@@ -110,6 +110,15 @@ Qt's paint engine swaps the source factor to ``GL_ONE`` because it composites
 *premultiplied* alpha, and leaves it that way. See :meth:`GLViewport._restore_gl_state`.
 """
 
+TEXT_IMAGE_PAD_PX = 1.0
+"""Logical-pixel guard band around a rasterized text run.
+
+The image is sized from the advance width and the line height, both of which bound the
+*layout* rather than the ink: anti-aliasing spreads coverage about a pixel further, and a
+negative left bearing puts part of a glyph left of the baseline origin. One pixel on each
+side keeps both inside the image instead of clipped against its edge.
+"""
+
 NEAR_CLIP_DISTANCE_FRACTION = 0.01
 """Near plane as a fraction of the orbit distance, when the camera is inside the scene.
 
@@ -163,6 +172,91 @@ def _rgb(color: str) -> tuple[float, float, float]:
     """``#rrggbb`` to a linear-ish 0..1 triple for a shader uniform."""
     text = color.lstrip("#")
     return tuple(int(text[i : i + 2], 16) / 255.0 for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def _blank_overlay_image(width: float, height: float, ratio: float) -> QtGui.QImage:
+    """A transparent premultiplied image of ``width`` x ``height`` *logical* pixels.
+
+    Sized in device pixels and tagged with the ratio, so a painter on it takes logical
+    coordinates and ``drawImage`` places it at logical size -- the overlay is authored once
+    and is correct on a HiDPI display without a second code path.
+    """
+    image = QtGui.QImage(
+        max(int(width * ratio + 0.5), 1),
+        max(int(height * ratio + 0.5), 1),
+        QtGui.QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    image.setDevicePixelRatio(ratio)
+    image.fill(QtCore.Qt.GlobalColor.transparent)
+    return image
+
+
+def _text_image(
+    text: str, font: QtGui.QFont, color: QtGui.QColor, ratio: float
+) -> tuple[QtGui.QImage, QtCore.QPointF]:
+    """Rasterize one run of text, with the offset from its baseline origin to the image.
+
+    Returns ``(image, offset)`` for ``painter.drawImage(baseline + offset, image)``, so the
+    caller keeps passing the same baseline point it passed to ``drawText``.
+
+    Why this exists: ``QPainter.drawText`` **on the viewport** goes through Qt's OpenGL
+    glyph cache, and on this context that cache returns eroded glyphs -- strokes broken
+    into speckle, unreadable at the sizes these overlays use. Measured against a raster
+    rendering of the identical string, font, size and colour, the difference is entirely in
+    the glyph path: ``drawImage`` through the *same* GL paint engine is pixel-exact. So the
+    text is rasterized here by the raster engine and blitted as an image.
+
+    This is not a text renderer. There is no glyph atlas, no cache and no DPI handling of
+    our own -- Qt still shapes, hints and rasterizes every glyph. Only the surface it
+    rasterizes onto has changed.
+    """
+    metrics = QtGui.QFontMetricsF(font)
+    # Sized from the advance and the line metrics rather than from ``boundingRect``.
+    # ``boundingRect`` is a glyph-outline bound, and when the font engine cannot supply one
+    # it does not fail -- it returns ``glyph_metrics_t``'s invalid sentinel, an origin of
+    # (100000, 100000). Used as a blit offset that puts the label a hundred thousand pixels
+    # off screen, so the text does not look wrong, it silently is not there. The offscreen
+    # Qt platform hits exactly that. Advance, ascent and descent are always well defined.
+    baseline = QtCore.QPointF(TEXT_IMAGE_PAD_PX, TEXT_IMAGE_PAD_PX + metrics.ascent())
+    image = _blank_overlay_image(
+        metrics.horizontalAdvance(text) + 2.0 * TEXT_IMAGE_PAD_PX,
+        metrics.height() + 2.0 * TEXT_IMAGE_PAD_PX,
+        ratio,
+    )
+    painter = QtGui.QPainter(image)
+    try:
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(baseline, text)
+    finally:
+        painter.end()
+    return image, QtCore.QPointF(-baseline.x(), -baseline.y())
+
+
+def _stats_image(lines: list[str], font: QtGui.QFont, ratio: float) -> QtGui.QImage:
+    """Rasterize the whole statistics box -- backing panel and every line -- as one image.
+
+    One image rather than one per line, because the panel and the text share a single
+    ``drawImage``; and rasterized rather than drawn on the viewport for the reason in
+    :func:`_text_image`. The geometry is unchanged from when this was a ``fillRect`` plus a
+    ``drawText`` per line, so the box looks exactly as it always did.
+    """
+    metrics = QtGui.QFontMetricsF(font)
+    width = max(metrics.horizontalAdvance(line) for line in lines) + 16
+    height = metrics.height() * len(lines) + 12
+    image = _blank_overlay_image(width, height, ratio)
+    painter = QtGui.QPainter(image)
+    try:
+        painter.fillRect(QtCore.QRectF(0.0, 0.0, width, height), QtGui.QColor(16, 18, 20, 190))
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor("#c9d3de"))
+        for index, line in enumerate(lines):
+            painter.drawText(
+                QtCore.QPointF(8.0, 8.0 + metrics.ascent() + index * metrics.height()), line
+            )
+    finally:
+        painter.end()
+    return image
 
 
 class _NodeState:
@@ -617,51 +711,71 @@ class GLViewport(QOpenGLWidget):
         if not labels and not orientation and not stats:
             return
 
+        ratio = self.devicePixelRatioF()
+        font = self.font()
+        font.setPointSizeF(max(font.pointSizeF() - 1.0, 7.0))
+
         painter = QtGui.QPainter(self)
         try:
-            font = painter.font()
-            font.setPointSizeF(max(font.pointSizeF() - 1.0, 7.0))
-            painter.setFont(font)
-
             if labels or orientation:
                 aspect = self.width() / max(self.height(), 1)
                 vp = self.camera.view_projection(aspect)
-                painter.setPen(QtGui.QColor("#e8d9a8"))
                 for position, name in labels:
                     point = self._project_to_widget(position, vp)
                     if point is not None:
-                        painter.drawText(point + QtCore.QPointF(6.0, -6.0), name)
+                        self._blit_text(
+                            painter, point + QtCore.QPointF(6.0, -6.0), name, font, "#e8d9a8", ratio
+                        )
 
                 # L/R/A/P/S/I, bold and in their own colour: mistaking one of these for a
                 # pivot name is how a mirrored volume gets accepted as correct.
                 if orientation:
-                    bold = painter.font()
+                    bold = QtGui.QFont(font)
                     bold.setBold(True)
-                    painter.setFont(bold)
-                    painter.setPen(QtGui.QColor("#7fd4ff"))
                     for position, letter in orientation:
                         point = self._project_to_widget(position, vp)
                         if point is not None:
-                            painter.drawText(point + QtCore.QPointF(-4.0, 4.0), letter)
-                    painter.setFont(font)
+                            self._blit_text(
+                                painter,
+                                point + QtCore.QPointF(-4.0, 4.0),
+                                letter,
+                                bold,
+                                "#7fd4ff",
+                                ratio,
+                            )
 
             if stats:
-                metrics = painter.fontMetrics()
-                width = max(metrics.horizontalAdvance(line) for line in stats) + 16
-                height = metrics.height() * len(stats) + 12
-                box = QtCore.QRectF(8.0, 34.0, float(width), float(height))
-                painter.fillRect(box, QtGui.QColor(16, 18, 20, 190))
-                painter.setPen(QtGui.QColor("#c9d3de"))
-                for index, line in enumerate(stats):
-                    painter.drawText(
-                        QtCore.QPointF(
-                            box.left() + 8.0,
-                            box.top() + 8.0 + metrics.ascent() + index * metrics.height(),
-                        ),
-                        line,
-                    )
+                painter.drawImage(QtCore.QPointF(8.0, 34.0), _stats_image(stats, font, ratio))
         finally:
             painter.end()
+
+    @staticmethod
+    def _blit_text(
+        painter: QtGui.QPainter,
+        baseline: QtCore.QPointF,
+        text: str,
+        font: QtGui.QFont,
+        color: str,
+        ratio: float,
+    ) -> None:
+        """Draw one text run at ``baseline``, rasterized off the GL glyph path.
+
+        Positionally equivalent to ``painter.drawText(baseline, text)``; see
+        :func:`_text_image` for why it cannot be that call.
+
+        The destination is snapped to a whole device pixel. These labels are anchored to
+        *projected* world points, so their coordinates are fractional in general, and
+        ``drawImage`` at a fractional offset resamples -- which would soften the very
+        glyphs this went to the trouble of rasterizing sharply.
+        """
+        image, offset = _text_image(text, font, QtGui.QColor(color), ratio)
+        top_left = baseline + offset
+        painter.drawImage(
+            QtCore.QPointF(
+                round(top_left.x() * ratio) / ratio, round(top_left.y() * ratio) / ratio
+            ),
+            image,
+        )
 
     def _project_to_widget(
         self, point: NDArray[np.float64], vp: NDArray[np.float64]

@@ -279,6 +279,30 @@ Text overlays generally use `QPainter`, not GL. A glyph atlas, its cache and its
 handling would be several hundred lines to reproduce something Qt already does correctly
 at every scale factor, and these overlays are diagnostic rather than part of an image.
 
+**They are rasterized to a `QImage` first, and blitted.** `QPainter.drawText` *on the
+viewport* goes through Qt's OpenGL glyph cache, and on at least one driver that cache
+returns eroded glyphs — strokes broken into scattered pixels, which at the 8 pt these
+overlays use is simply unreadable. It is specifically the glyph path: `drawImage` through
+the *same* GL paint engine is pixel-exact, and none of the GL state this module owns
+changes the outcome. Forcing the premultiplied blend factor Qt's engine assumes, setting
+`GL_UNPACK_ALIGNMENT` to 4, disabling `GL_MULTISAMPLE` and disabling subpixel
+anti-aliasing were each measured, and each left the output byte-identical.
+
+So `_text_image` and `_stats_image` draw with the **raster** paint engine and the result is
+blitted. This is not a text renderer: Qt still shapes, hints and rasterizes every glyph,
+and there is no atlas, no cache and no DPI handling of our own — only the surface the
+glyphs land on has changed. Two consequences worth keeping:
+
+* The image is sized from the **advance and line metrics**, never from
+  `QFontMetricsF.boundingRect`. An outline bound is allowed to be unavailable, and Qt does
+  not report that as an error — it returns `glyph_metrics_t`'s invalid sentinel, an origin
+  of (100000, 100000). Used as a blit offset that places the label a hundred thousand
+  pixels off screen, so the text is not wrong, it is silently absent. The offscreen Qt
+  platform hits exactly this, which is why the test for it runs there.
+* Blit destinations are snapped to whole device pixels. Labels anchored to *projected*
+  world points have fractional coordinates, and `drawImage` at a fractional offset
+  resamples — which would soften the very glyphs this went to the trouble of sharpening.
+
 **A `QPainter` on the viewport costs GL state, and the cost is not paid back.** Qt draws it
 with its own OpenGL paint engine, which returns the context with `GL_MULTISAMPLE`,
 `GL_BLEND` and `GL_DEPTH_TEST` disabled and the blend source factor switched from
