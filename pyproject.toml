@@ -49,6 +49,7 @@ include = ["xraysim*"]
 
 [tool.setuptools.package-data]
 xraysim = ["data/*.npz", "data/*.json"]
+"xraysim.gui" = ["resources/*.png"]
 
 # ---------------------------------------------------------------- ruff
 [tool.ruff]

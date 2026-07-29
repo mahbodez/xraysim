@@ -87,13 +87,29 @@ def main(argv: list[str] | None = None) -> int:
 
     from PySide6 import QtWidgets
 
+    from xraysim.gui import resources
     from xraysim.gui.main_window import MainWindow
     from xraysim.gui.theme import apply_theme
+
+    # Must precede the first window: Windows reads the AppUserModelID when the taskbar
+    # button is created, and will not revisit it.
+    resources.apply_taskbar_identity()
 
     app = QtWidgets.QApplication([sys.argv[0]])
     app.setApplicationName("xraysim")
     app.setOrganizationName("xraysim")
+    app.setWindowIcon(resources.app_icon())
     apply_theme(persist=False)  # load saved preference; do not rewrite settings on launch
+
+    # The splash covers scene loading and MainWindow construction, which is where the
+    # Warp and GL start-up cost lands. It is dismissed by the window itself, so there is
+    # no timer and no minimum display time.
+    screen = app.primaryScreen()
+    splash = QtWidgets.QSplashScreen(
+        resources.splash_pixmap(screen.devicePixelRatio() if screen is not None else 1.0)
+    )
+    splash.show()
+    app.processEvents()
 
     scene = None
     if args.scene:
@@ -107,6 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     window = MainWindow(scene)
     window.gl_environment = gl_env
     window.show()
+    splash.finish(window)
     try:
         return app.exec()
     finally:

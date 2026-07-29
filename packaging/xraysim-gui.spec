@@ -14,6 +14,8 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files
 SPECDIR = Path(SPECPATH).resolve()
 ROOT = SPECDIR.parent
 DATA_DIR = ROOT / "xraysim" / "data"
+GUI_RESOURCE_DIR = ROOT / "xraysim" / "gui" / "resources"
+ICON = SPECDIR / "xraysim.ico"
 
 # Shipped physics tables — required at runtime; paths use ``Path(__file__)``.
 datas = [
@@ -22,6 +24,13 @@ datas = [
     (str(DATA_DIR / "materials_icru.json"), "xraysim/data"),
 ]
 datas += collect_data_files("xraysim", includes=["data/*"])
+
+# Window/taskbar icon and splash artwork. Resolved at runtime relative to the
+# resources package, so the freeze must reproduce that directory layout.
+datas += [
+    (str(GUI_RESOURCE_DIR / "logo.png"), "xraysim/gui/resources"),
+    (str(GUI_RESOURCE_DIR / "splash.png"), "xraysim/gui/resources"),
+]
 
 hiddenimports: list[str] = [
     "xraysim.gui.app",
@@ -167,6 +176,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=True,  # research tool: keep stdout for --version / logs
+    icon=str(ICON) if ICON.is_file() else None,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
