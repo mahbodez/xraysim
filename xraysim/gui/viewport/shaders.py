@@ -33,6 +33,8 @@ __all__ = [
     "OUTLINE_FRAGMENT",
     "RESOLVE_FRAGMENT",
     "SCREEN_VERTEX",
+    "SLICE_FRAGMENT",
+    "SLICE_VERTEX",
 ]
 
 SCREEN_VERTEX = """
@@ -227,12 +229,64 @@ void main() {
     if (u_edged == 1) {
         base = mix(vec3(0.05), base, edge_factor());
     }
-    // Viewport shading only. The X-ray ActiveShade image has its own log/window-level
-    // path and must never come through here (section 1.5).
+    // Viewport shading only. The X-ray image has its own log/window-level path in the
+    // Render View and must never come through here (section 1.5).
     if (u_srgb == 1) {
         base = pow(max(base, vec3(0.0)), vec3(1.0 / 2.2));
     }
     f_color = vec4(base, u_alpha);
+}
+"""
+
+# --------------------------------------------------------------------------- volume slices
+SLICE_VERTEX = """
+#version 330
+uniform mat4 u_mvp;
+in vec3 in_position;   // already in world space
+in vec3 in_uvw;        // normalised volume coordinate, 0..1 on each axis
+out vec3 v_uvw;
+void main() {
+    v_uvw = in_uvw;
+    gl_Position = u_mvp * vec4(in_position, 1.0);
+}
+"""
+
+SLICE_FRAGMENT = """
+#version 330
+uniform sampler3D u_volume;
+uniform sampler2D u_lut;      // N x 1 RGBA, indexed by normalised density
+uniform float u_density_lo;
+uniform float u_density_hi;
+uniform float u_opacity;
+uniform vec3 u_crop_lo;
+uniform vec3 u_crop_hi;
+uniform int u_srgb;
+in vec3 v_uvw;
+out vec4 f_color;
+
+// The 3D texture holds *density*, which is what a VolumeNode stores; the colour table is
+// authored in HU and was converted to a density ramp on the CPU, once, when it was built.
+// Doing it the other way round -- inverting the HU curve per voxel -- would be a hundred
+// million interpolations per upload for a preview nobody measures anything from.
+void main() {
+    if (any(lessThan(v_uvw, u_crop_lo)) || any(greaterThan(v_uvw, u_crop_hi))) discard;
+
+    float density = texture(u_volume, v_uvw).r;
+    float t = clamp(
+        (density - u_density_lo) / max(u_density_hi - u_density_lo, 1e-6), 0.0, 1.0
+    );
+    vec4 rgba = texture(u_lut, vec2(t, 0.5));
+
+    float alpha = clamp(rgba.a * u_opacity, 0.0, 1.0);
+    // Below this the fragment contributes less than one 8-bit level; discarding keeps the
+    // air around the patient from writing a uniform grey wash over the grid behind it.
+    if (alpha < 0.004) discard;
+
+    vec3 colour = rgba.rgb;
+    if (u_srgb == 1) {
+        colour = pow(max(colour, vec3(0.0)), vec3(1.0 / 2.2));
+    }
+    f_color = vec4(colour, alpha);
 }
 """
 

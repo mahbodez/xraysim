@@ -54,7 +54,8 @@ into the pass whose entire point is to avoid it.
 ```
 xraysim/
   core/         units  scene  nodes  transform  commands  serialize  events
-                logging_config
+                logging_config  pivot  align  expressions  settings/
+                volume_lut  import_policy
   materials/    material  database  presets  xcom
   spectra/      tube  filtration  hvl
   geometry/     mesh_io  mesh_repair  mesh_health  volume_io  hu_map
@@ -64,13 +65,21 @@ xraysim/
   source/       source  focal_spot  heel  collimator
   detector/     detector  response  mtf  noise  grid  postproc  scatter
   api/          facade  presets  batch  rand  cli  rest
-  gui/          app  main_window  viewport/  panels/  theme/
+  gui/          app  main_window  viewport/  panels/  dialogs/  widgets/  theme/
   data/         nist_xcom.npz  spectra_w.npz  materials_icru.json
 tools/          build_xcom_tables  build_spectra  build_material_presets
                 build_reference_values
 tests/          unit/  validation/  golden/
-docs/           physics  architecture  limitations  DEPENDENCIES
+docs/           physics  architecture  viewport  settings  limitations
+                DEPENDENCIES
 ```
+
+Two of those `core/` modules exist there rather than in `gui/` for the same reason: the
+decisions they hold are testable without a widget and must stay Qt-free. `volume_lut` is
+the HU-to-tissue-colour table the viewport preview samples; `import_policy` decides what a
+dropped file is, how big it should be and which way up it was authored. The GL and Qt
+halves that consume them live in `gui/viewport/volume_preview.py` and
+`gui/dialogs/import_options.py`. See [viewport.md](viewport.md).
 
 ### The dependency rule
 

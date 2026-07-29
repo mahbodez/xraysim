@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from xraysim.core.settings.spec import Kind, Tier, group, setting
+from xraysim.core.volume_lut import preset_names
 
 __all__ = [
     "AASettings",
@@ -478,10 +479,6 @@ class SelectionSettings:
         "#ffe9a8", kind=Kind.COLOR, label="Selected + hovered colour",
         category="Viewport/Selection", invalidates="viewport",
     )
-    frozen_color: str = setting(
-        "#7a8290", kind=Kind.COLOR, label="Frozen / reference colour",
-        category="Viewport/Selection", invalidates="viewport",
-    )
     outline_width: float = setting(
         2.0, minimum=1.0, maximum=12.0, step=1.0, decimals=0, unit="px",
         label="Outline width", category="Viewport/Selection", invalidates="viewport",
@@ -545,20 +542,6 @@ class PerformanceSettings:
         tooltip="Resolution factor while navigating, when interactive downgrade is on.",
         invalidates="viewport",
     )
-    target_fps: int = setting(
-        60, minimum=10, maximum=240, step=5, unit="fps",
-        label="Target frame rate", category="Viewport/Performance",
-    )
-    volume_lod: bool = setting(
-        True,
-        label="Volume level of detail",
-        category="Viewport/Performance",
-        tooltip="Step the volume preview coarsely while navigating and refine on idle.",
-        invalidates="viewport",
-    )
-    vsync: bool = setting(
-        True, label="VSync", category="Viewport/Performance", requires_restart=True,
-    )
     xray_preview_scale: float = setting(
         0.25, minimum=0.05, maximum=1.0, step=0.05, decimals=2,
         label="Interactive render scale",
@@ -572,16 +555,26 @@ class PerformanceSettings:
 class VolumePreviewSettings:
     """Real-time voxel preview (section 3.8).
 
-    ``slices`` is the default deliberately: for placing anatomy relative to a source and
-    a detector, three orthoslices with a clinical window are more informative and far
-    cheaper than a DVR, and they read instantly. DVR and iso-surface modes, and the
-    transfer-function settings that only they used, are not offered at all for the same
-    reason.
+    Two decisions shape everything here.
+
+    **The preview is three orthoslices, not a DVR.** For placing anatomy relative to a
+    source and a detector, slices are more informative than a rendered fog and cost a
+    fraction of the effort; ray marching, empty-space skipping, LOD stepping and the
+    step-quality settings that only they used are not offered. ``mip``, ``minip`` and
+    ``average`` are gone with them: they are greyscale projection modes that a colour
+    lookup table does not serve.
+
+    **Colour comes from a lookup table, not a transfer function.** The user picks an
+    HU-range-to-tissue-colour mapping in the manner of 3D Slicer's volume presets, or
+    defines one. Greyscale window/level was declared here and is gone: it is a second,
+    redundant way to decide what a voxel looks like, and having both means every
+    screenshot needs a caption saying which one produced it. See
+    :mod:`xraysim.core.volume_lut`.
     """
 
     mode: str = setting(
         "slices",
-        choices=("bbox", "slices", "mip", "minip", "average"),
+        choices=("bbox", "slices"),
         label="Preview mode",
         category="Viewport/Volume",
         tooltip="How voxel volumes are drawn in the 3D viewport. Never a radiograph -- "
@@ -589,78 +582,46 @@ class VolumePreviewSettings:
         invalidates="viewport",
         scene_overridable=True,
     )
-    quality_interactive: float = setting(
-        0.5, minimum=0.25, maximum=2.0, step=0.05, decimals=2,
-        label="Step quality (interactive)",
+    lut_preset: str = setting(
+        "CT-All",
+        choices=preset_names(),
+        label="Colour preset",
         category="Viewport/Volume",
-        tooltip="Ray-march step as a fraction of the smallest voxel dimension while navigating.",
+        tooltip="HU-range-to-tissue-colour mapping. 'Custom' uses the band table below.",
         invalidates="viewport",
+        scene_overridable=True,
     )
-    quality_idle: float = setting(
-        0.25, minimum=0.1, maximum=2.0, step=0.05, decimals=2,
-        label="Step quality (idle)", category="Viewport/Volume", invalidates="viewport",
+    lut_bands: list = setting(
+        [],
+        kind=Kind.LIST,
+        label="Custom colour bands",
+        category="Viewport/Volume",
+        tooltip="Ordered, non-overlapping HU bands used when the preset is 'Custom'. "
+        "Saved with the scene, because a mapping chosen for one patient's anatomy is "
+        "rarely the right one for the next.",
+        tier=Tier.SCENE,
+        widget="volume_lut",
+        invalidates="viewport",
     )
     preview_resolution_budget_mb: int = setting(
         64, minimum=4, maximum=2048, step=8, unit="MB",
         label="Preview texture budget",
         category="Viewport/Volume",
-        tooltip="Downsampled preview textures are built to fit this budget. "
-        "512^3 x R16F is 268 MB, which is why the preview is downsampled.",
+        tooltip="The volume is uploaded as one 3D texture and downsampled to fit this "
+        "budget. 512^3 x R16F is 268 MB, which is why it is downsampled.",
         logarithmic=True,
-    )
-    full_res_on_idle: bool = setting(
-        False,
-        label="Full resolution on idle",
-        category="Viewport/Volume",
-        tooltip="Upgrade to the full-resolution texture when idle, if VRAM allows.",
         invalidates="viewport",
     )
     interpolation: str = setting(
         "linear", choices=("nearest", "linear"),
         label="Interpolation", category="Viewport/Volume", invalidates="viewport",
     )
-    window: float = setting(
-        1500.0, minimum=1.0, maximum=4000.0, step=10.0, decimals=0, unit="HU",
-        label="Window width", category="Viewport/Volume",
-        tier=Tier.SCENE, invalidates="viewport",
-    )
-    level: float = setting(
-        -600.0, minimum=-1024.0, maximum=3000.0, step=10.0, decimals=0, unit="HU",
-        label="Window level", category="Viewport/Volume",
-        tier=Tier.SCENE, invalidates="viewport",
-    )
-    wl_preset: str = setting(
-        "Lung",
-        choices=("Custom", "Lung", "Mediastinum", "Bone", "Abdomen", "Brain", "Angio"),
-        label="Window preset", category="Viewport/Volume",
-        tier=Tier.SCENE, invalidates="viewport",
-    )
     opacity_scale: float = setting(
         1.0, minimum=0.01, maximum=20.0, step=0.05, decimals=2, logarithmic=True,
-        label="Opacity scale", category="Viewport/Volume", invalidates="viewport",
-    )
-    gradient_shading: bool = setting(
-        True,
-        label="Gradient shading",
+        label="Opacity scale",
         category="Viewport/Volume",
-        tooltip="Central-difference normals computed on the fly; no precomputed gradient texture.",
-        invalidates="viewport",
-    )
-    light_direction: tuple = setting(
-        (0.3, -0.5, 0.8),
-        kind=Kind.VEC,
-        minimum=-1.0,
-        maximum=1.0,
-        label="Light direction",
-        category="Viewport/Volume",
-        invalidates="viewport",
-    )
-    empty_space_skipping: bool = setting(
-        True,
-        label="Empty-space skipping",
-        category="Viewport/Volume",
-        tooltip="Skip 16^3 blocks that are wholly transparent under the current transfer "
-        "function. Chest CT is mostly air, so this typically halves the marching cost.",
+        tooltip="Multiplies every band's opacity. Changing it does not rebuild the "
+        "colour table.",
         invalidates="viewport",
     )
     crop_box: tuple = setting(
@@ -813,9 +774,12 @@ class ImportSettings:
     )
     volume_preview_downsample: bool = setting(
         True,
-        label="Build volume preview texture",
+        label="Downsample volume previews",
         category="Import",
-        tooltip="Build the downsampled OpenGL preview texture during import.",
+        tooltip="Shrink the viewport's 3D preview texture to fit the preview budget. "
+        "Turn it off to upload every voxel, which is sharper and costs VRAM in "
+        "proportion; the driver's GL_MAX_3D_TEXTURE_SIZE still applies either way.",
+        invalidates="viewport",
     )
     default_priority: int = setting(
         0, minimum=-1000, maximum=1000, step=1,
@@ -837,15 +801,6 @@ class AppSettings:
         ),
         label="Theme",
         category="Application",
-    )
-    keymap: str = setting(
-        "max",
-        choices=("max",),
-        label="Keymap preset",
-        category="Application/Keymap",
-        tooltip="Shipped default is the 3ds Max-style map. Additional preset maps ship as "
-        "keymap files; no shortcut is hard-coded in a widget.",
-        widget="keymap",
     )
     autosave_minutes: int = setting(
         0, minimum=0, maximum=120, step=1, unit="min",

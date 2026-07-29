@@ -27,50 +27,7 @@ from xraysim.core.settings.spec import field_specs
 
 # Paths whose feature is not built yet. The value is the phase that will wire it, so this
 # is a work list rather than a suppression file.
-DEFERRED: dict[str, str] = {
-    # P6 -- real-time voxel volume preview (spec v2 section 3).
-    "viewport.volume.mode": "P6",
-    "viewport.volume.quality_interactive": "P6",
-    "viewport.volume.quality_idle": "P6",
-    "viewport.volume.preview_resolution_budget_mb": "P6",
-    "viewport.volume.full_res_on_idle": "P6",
-    "viewport.volume.interpolation": "P6",
-    "viewport.volume.window": "P6",
-    "viewport.volume.level": "P6",
-    "viewport.volume.wl_preset": "P6",
-    "viewport.volume.opacity_scale": "P6",
-    "viewport.volume.gradient_shading": "P6",
-    "viewport.volume.light_direction": "P6",
-    "viewport.volume.empty_space_skipping": "P6",
-    "viewport.volume.crop_box": "P6",
-    "viewport.volume.slice_x_enabled": "P6",
-    "viewport.volume.slice_y_enabled": "P6",
-    "viewport.volume.slice_z_enabled": "P6",
-    "viewport.volume.slice_x_position": "P6",
-    "viewport.volume.slice_y_position": "P6",
-    "viewport.volume.slice_z_position": "P6",
-    "viewport.volume.show_slice_frames": "P6",
-    "viewport.volume.show_orientation_labels": "P6",
-    "viewport.performance.volume_lod": "P6",
-    # P7 -- drag-and-drop import (spec v2 section 6).
-    "import.drop_placement": "P7",
-    "import.ask_every_time": "P7",
-    "import.default_scale_to_mm": "P7",
-    "import.plausible_min_mm": "P7",
-    "import.plausible_max_mm": "P7",
-    "import.axis_convention": "P7",
-    "import.material_strategy": "P7",
-    "import.default_material": "P7",
-    "import.run_mesh_repair": "P7",
-    "import.hu_map": "P7",
-    "import.volume_preview_downsample": "P7",
-    "import.default_priority": "P7",
-    # Features that do not exist yet at all.
-    "viewport.selection.frozen_color": "object freeze / reference display",
-    "viewport.performance.target_fps": "adaptive quality loop",
-    "viewport.performance.vsync": "swap-interval control at startup",
-    "app.keymap": "additional shipped keymap presets; only 'max' exists so far",
-}
+DEFERRED: dict[str, str] = {}
 
 _SCHEMA_MODULES = {"schema.py", "spec.py", "storage.py"}
 

@@ -105,7 +105,8 @@ xraysim-gui [scene.json]
 ```
 
 3ds Max navigation and panel scheme: a single 3D viewport with a dockable X-ray render
-view, and X-ray as a viewport shading mode (ActiveShade).
+view. The viewport draws preview shading only and never a radiograph — see
+[docs/viewport.md](docs/viewport.md).
 
 | Input | Action |
 |---|---|
@@ -124,14 +125,23 @@ view, and X-ray as a viewport shading mode (ActiveShade).
 | F3 / F4 | Wireframe / edged faces |
 | T / L / F / P | Top / Left / Front / Perspective |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
-| F9 / F10 | Render / ActiveShade |
+| F9 | Render now (X-ray Render View dock) |
 
 The gizmo holds a constant pixel size at any zoom and solves each drag against the
 cursor's *absolute* position, so the handle you grabbed stays under the pointer instead of
 drifting; axis, plane and screen-space handles are all pickable, RMB or Esc cancels a drag
-in progress, and one drag becomes one undo step. In ActiveShade the render is letterboxed
-to the detector's physical aspect ratio rather than stretched to the viewport, and clicks
+in progress, and one drag becomes one undo step. In the Render View the image is
+letterboxed to the detector's physical aspect ratio rather than stretched, and clicks
 select through the `object_id` AOV, so you pick the object the ray actually hit.
+
+There is deliberately no in-viewport X-ray mode. One existed and was removed: it
+tone-mapped through a second, private path that drifted out of step with the Render
+View's, so the same render looked like two different images depending on which panel you
+read it in.
+
+Every shortcut comes from `<config>/keymap.json` and is rebindable in
+File ▸ Preferences ▸ Keymap; conflicts are refused with the owning action named. Mouse
+gestures are not remappable. See [docs/settings.md](docs/settings.md).
 
 Image row 0 is the top of the picture: the detector's local +Y is the panel's *up*
 direction, so the row axis runs the other way, and a superior structure images at the top on
@@ -142,8 +152,22 @@ produce.
 
 Materials drag from the Material Editor list onto an object in either the viewport or the
 Scene Explorer; the drop target highlights as you pass over it. Editing a material, moving
-an object or dropping a new material re-renders ActiveShade continuously (at reduced
+an object or dropping a new material re-renders the Render View continuously (at reduced
 resolution while you drag, full quality once you let go).
+
+Meshes, CT volumes and scene files can be dragged into the viewport from the file manager.
+Where an object lands is `import.drop_placement` — the world origin, the cursor on the
+grid, the cursor on the surface under it, the scene centre or the volume origin. One drop
+is one undo entry however many files it held. An assumed unit scale, an implausible
+imported size and a detected Y-up axis convention are all *reported*, never applied
+silently, and the warning is non-modal so a drag of forty files does not become forty
+clicks.
+
+CT volumes preview as three orthoslices coloured through an HU-range-to-tissue-colour
+table, in the manner of 3D Slicer's volume presets — `CT-Air-Lung`, `CT-Soft-Tissue`,
+`CT-Bone`, `CT-All`, or your own bands edited in Preferences and saved with the scene. A
+corner badge names the mode and the table for as long as it is on screen, because a
+coloured slice is not a radiograph.
 
 The Create tab is generated from the primitive library in
 `xraysim/geometry/primitives.py` — box, slab, sphere, ellipsoid, cylinder, tube, cone,

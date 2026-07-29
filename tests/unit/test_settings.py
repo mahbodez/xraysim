@@ -89,7 +89,7 @@ class TestSchema:
             "viewport.helpers.show_pivots",
             "viewport.volume.mode",
             "viewport.volume.crop_box",
-            "viewport.volume.full_res_on_idle",
+            "viewport.volume.lut_preset",
             "import.drop_placement",
         ):
             assert path in store.specs, path
@@ -423,7 +423,7 @@ class TestTiers:
     def test_scene_tier_settings_are_not_written_to_preferences(
         self, store: SettingsStore, tmp_path: Path
     ) -> None:
-        assert store.spec("viewport.volume.window").tier is Tier.SCENE
+        assert store.spec("viewport.volume.crop_box").tier is Tier.SCENE
         assert store.spec("viewport.aa.mode").tier is Tier.PREFERENCE
 
     def test_session_tier_goes_to_its_own_file(

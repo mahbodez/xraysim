@@ -56,6 +56,15 @@ from xraysim.gui.viewport.shaders import (
     OUTLINE_FRAGMENT,
     RESOLVE_FRAGMENT,
     SCREEN_VERTEX,
+    SLICE_FRAGMENT,
+    SLICE_VERTEX,
+)
+from xraysim.gui.viewport.volume_preview import (
+    VolumePreviewCache,
+    crop_bounds,
+    hu_map_for,
+    orientation_labels,
+    slice_quads,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -181,13 +190,16 @@ class GLViewport(QOpenGLWidget):
     """The whole selection as a ``list[str]``, active member last (section 2.5)."""
 
     transformChanging = QtCore.Signal(str)
-    """Emitted continuously during a gizmo drag, for real-time ActiveShade."""
+    """Emitted continuously during a gizmo drag, so the Render View can keep up."""
 
     transformDragFinished = QtCore.Signal(str, object)
     cameraChanged = QtCore.Signal()
     statusMessage = QtCore.Signal(str)
     contextMenuRequested = QtCore.Signal(object)
     materialDropped = QtCore.Signal(str, str)
+    filesDropped = QtCore.Signal(list, object)
+    """``(paths, world point)`` for a file drop. The main window does the importing."""
+
     deleteRequested = QtCore.Signal()
     cloneRequested = QtCore.Signal()
     renameRequested = QtCore.Signal()
@@ -234,6 +246,8 @@ class GLViewport(QOpenGLWidget):
         self._outline_prog: Any = None
         self._resolve_prog: Any = None
         self._background_prog: Any = None
+        self._slice_prog: Any = None
+        self._volumes = VolumePreviewCache()
         self._mesh_cache: dict[str, Any] = {}
         self._id_cache: dict[str, Any] = {}
         self._grid_vao: Any = None
@@ -247,6 +261,8 @@ class GLViewport(QOpenGLWidget):
         self._frame_ms = 0.0
         self._pass_ms: dict[str, float] = {}
         self._pivot_labels: list[tuple[NDArray[np.float64], str]] = []
+        self._volume_label_points: list[tuple[NDArray[np.float64], str]] = []
+        """L/R/A/P/S/I anchors collected during the volume pass, drawn by QPainter."""
 
         # Hover state (section 2.2): the ID buffer is sampled inside paintGL, right after
         # the ID pass, so hover costs no extra pipeline flush of its own.
@@ -262,6 +278,12 @@ class GLViewport(QOpenGLWidget):
         self._unsubscribe: list[Any] = []
         self._gl_error: str | None = None
         self._qt_fbo: Any = None
+        self._active_fbo: Any = None
+        """Whichever framebuffer the current pass is drawing into.
+
+        moderngl puts ``depth_mask`` on the framebuffer rather than the context, and the
+        transparent volume slices need to turn depth *writes* off without turning depth
+        *testing* off, so the pass has to know where it is drawing."""
         self.renderer_name: str = ""
 
         self._last_pos = QtCore.QPointF()
@@ -417,8 +439,22 @@ class GLViewport(QOpenGLWidget):
         self._badge.raise_()
 
     def _preview_badge_text(self) -> str:
-        """Placeholder for the volume-preview badge of section 3.7."""
-        return ""
+        """The volume-preview badge required by section 3.7.
+
+        A coloured, semi-transparent volume looks enough like an image that somebody will
+        eventually screenshot one and call it a radiograph. The badge is the standing
+        answer: it names the preview mode and the colour table, and it is on screen the
+        whole time the preview is, not just when it is switched on.
+        """
+        if str(self.config.volume.mode) == "bbox":
+            return ""
+        if not any(
+            isinstance(node, VolumeNode) and node.visible and node.density.size
+            for node in self.scene
+        ):
+            return ""
+        preset = str(self.config.volume.lut_preset)
+        return f"Volume preview: slices / {preset} -- not a render"
 
     def set_projection(self, orthographic: bool) -> None:
         """Switch between perspective and orthographic projection without moving the camera."""
@@ -516,6 +552,9 @@ class GLViewport(QOpenGLWidget):
             self._background_prog = self._ctx.program(
                 vertex_shader=SCREEN_VERTEX, fragment_shader=BACKGROUND_FRAGMENT
             )
+            self._slice_prog = self._ctx.program(
+                vertex_shader=SLICE_VERTEX, fragment_shader=SLICE_FRAGMENT
+            )
             self._build_grid()
         except Exception as exc:
             self._ctx = None
@@ -551,11 +590,12 @@ class GLViewport(QOpenGLWidget):
             logger.debug("text overlay skipped: %s", exc)
 
     def _paint_text_overlays(self) -> None:
-        """Pivot labels and the frame-statistics overlay (section 1.5)."""
+        """Pivot labels, volume orientation letters and the statistics overlay (§1.5, §3.8)."""
         helpers = self.config.helpers
         labels = self._pivot_labels if helpers.pivot_labels else []
+        orientation = self._volume_label_points
         stats = self._stats_lines() if helpers.stats_overlay else []
-        if not labels and not stats:
+        if not labels and not orientation and not stats:
             return
 
         painter = QtGui.QPainter(self)
@@ -564,7 +604,7 @@ class GLViewport(QOpenGLWidget):
             font.setPointSizeF(max(font.pointSizeF() - 1.0, 7.0))
             painter.setFont(font)
 
-            if labels:
+            if labels or orientation:
                 aspect = self.width() / max(self.height(), 1)
                 vp = self.camera.view_projection(aspect)
                 painter.setPen(QtGui.QColor("#e8d9a8"))
@@ -572,6 +612,19 @@ class GLViewport(QOpenGLWidget):
                     point = self._project_to_widget(position, vp)
                     if point is not None:
                         painter.drawText(point + QtCore.QPointF(6.0, -6.0), name)
+
+                # L/R/A/P/S/I, bold and in their own colour: mistaking one of these for a
+                # pivot name is how a mirrored volume gets accepted as correct.
+                if orientation:
+                    bold = painter.font()
+                    bold.setBold(True)
+                    painter.setFont(bold)
+                    painter.setPen(QtGui.QColor("#7fd4ff"))
+                    for position, letter in orientation:
+                        point = self._project_to_widget(position, vp)
+                        if point is not None:
+                            painter.drawText(point + QtCore.QPointF(-4.0, 4.0), letter)
+                    painter.setFont(font)
 
             if stats:
                 metrics = painter.fontMetrics()
@@ -836,7 +889,12 @@ class GLViewport(QOpenGLWidget):
         return vao, id_vao
 
     def invalidate_mesh_cache(self, node_id: str | None = None) -> None:
-        """Drop cached GL buffers after a geometry change."""
+        """Drop cached GL buffers after a geometry change.
+
+        Volume textures go with them. They are keyed by node id, so a scene reload that
+        reuses an id -- opening a second scene written by the same session -- would
+        otherwise show the previous patient's voxels inside the new bounding box.
+        """
         if node_id is None:
             self._mesh_cache.clear()
             self._id_cache.clear()
@@ -844,6 +902,7 @@ class GLViewport(QOpenGLWidget):
             for cache in (self._mesh_cache, self._id_cache):
                 for key in [k for k in cache if k.startswith(f"{node_id}:")]:
                     del cache[key]
+        self._volumes.forget(node_id)
 
     # ------------------------------------------------------------------ painting
     def resizeGL(self, w: int, h: int) -> None:
@@ -918,6 +977,7 @@ class GLViewport(QOpenGLWidget):
 
         target = self.targets.geometry_target()
         target.use()
+        self._active_fbo = target
         self._ctx.viewport = (0, 0, *size)
         self._ctx.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
         self._draw_background(config)
@@ -961,6 +1021,7 @@ class GLViewport(QOpenGLWidget):
         if config.shading.backface_culling and not wireframe:
             self._ctx.enable(moderngl.CULL_FACE)
 
+        volumes: list[VolumeNode] = []
         for node in self.scene:
             if not node.visible:
                 continue
@@ -969,6 +1030,7 @@ class GLViewport(QOpenGLWidget):
             elif isinstance(node, VolumeNode) and node.density.size:
                 if config.volume.show_bbox or config.helpers.show_volume_bounds:
                     self._draw_volume_box(node, vp)
+                volumes.append(node)
             elif (
                 (isinstance(node, SourceNode) and config.helpers.show_source)
                 or (isinstance(node, DetectorNode) and config.helpers.show_detector)
@@ -977,6 +1039,11 @@ class GLViewport(QOpenGLWidget):
 
         self._ctx.disable(moderngl.CULL_FACE)
         self._ctx.wireframe = False
+        # Slices are semi-transparent, so they go after every opaque draw. Depth *testing*
+        # stays on -- a mesh in front of the volume must still occlude it -- while depth
+        # *writing* is off, so two slices of the same volume blend instead of one of them
+        # winning the whole crossing line.
+        self._draw_volume_slices(config, volumes, vp)
         self._draw_beam_helpers(config, vp)
 
     def _paint_direct(self) -> None:
@@ -985,6 +1052,7 @@ class GLViewport(QOpenGLWidget):
         aspect = self.width() / max(self.height(), 1)
         vp = self.camera.view_projection(aspect).astype(np.float32)
         self._qt_fbo.use()
+        self._active_fbo = self._qt_fbo
         self._ctx.clear(0.16, 0.16, 0.17, 1.0)
         self._draw_scene(self.config, vp, (self.width(), self.height()))
         self._draw_overlays(aspect, vp)
@@ -1319,6 +1387,117 @@ class GLViewport(QOpenGLWidget):
         lo, hi = node.bounds_local()
         self._draw_box(lo, hi, node.transform.matrix(), vp, (0.35, 0.6, 0.85),
                        selected=self.is_selected(node.node_id))
+
+    # ------------------------------------------------------------------ volume preview
+    def _draw_volume_slices(
+        self, config: Any, volumes: list[VolumeNode], vp: NDArray[np.float32]
+    ) -> None:
+        """Three LUT-coloured orthoslices per volume (section 3.8).
+
+        A failure anywhere in here -- a driver that will not take a 3D texture, a volume
+        larger than ``GL_MAX_3D_TEXTURE_SIZE`` even downsampled -- leaves the bounding box
+        and nothing else. The preview is decorative; losing it must never cost the frame.
+        """
+        self._volume_label_points = []
+        if str(config.volume.mode) != "slices" or not volumes or self._slice_prog is None:
+            return
+        fbo = self._active_fbo
+
+        from xraysim.core.settings import settings
+
+        lut = self._volume_lut()
+        max_3d = self.capabilities.max_3d_texture if self.capabilities else 0
+        budget = int(config.volume.preview_resolution_budget_mb)
+        interpolation = str(config.volume.interpolation)
+        downsample = bool(settings().get("import.volume_preview_downsample"))
+        crop_lo, crop_hi = crop_bounds(config.volume.crop_box)
+
+        if fbo is not None:
+            fbo.depth_mask = False
+        try:
+            for node in volumes:
+                try:
+                    texture = self._volumes.volume_texture(
+                        self._ctx, node, budget, max_3d, interpolation, downsample
+                    )
+                except Exception as exc:  # pragma: no cover - driver dependent
+                    logger.warning("volume preview unavailable for %r: %s", node.name, exc)
+                    continue
+                if texture is None:
+                    continue
+
+                quads = slice_quads(node, config)
+                if not quads:
+                    continue
+
+                palette = self._volumes.palette(
+                    self._ctx, lut, hu_map_for(node),
+                    texture.density_lo, texture.density_hi,
+                )
+                texture.texture.use(location=0)
+                palette.use(location=1)
+                _write(self._slice_prog, "mvp", vp.T.tobytes())
+                _set(
+                    self._slice_prog,
+                    volume=0,
+                    lut=1,
+                    density_lo=texture.density_lo,
+                    density_hi=texture.density_hi,
+                    opacity=float(config.volume.opacity_scale),
+                    crop_lo=tuple(float(v) for v in crop_lo),
+                    crop_hi=tuple(float(v) for v in crop_hi),
+                    srgb=1 if config.color.srgb_output else 0,
+                )
+                for quad in quads:
+                    self._draw_slice_quad(quad)
+                if config.volume.show_slice_frames:
+                    self._draw_slice_frames(quads, vp)
+                if config.volume.show_orientation_labels:
+                    self._volume_label_points += orientation_labels(node)
+        finally:
+            if fbo is not None:
+                fbo.depth_mask = True
+
+    def _draw_slice_quad(self, quad: Any) -> None:
+        """One textured quad. The VBO is per-frame: three of them, at 96 bytes each."""
+        import moderngl
+
+        data = np.hstack([quad.world, quad.uvw]).astype(np.float32).ravel()
+        vbo = self._ctx.buffer(data.tobytes())
+        vao = self._ctx.vertex_array(
+            self._slice_prog, [(vbo, "3f 3f", "in_position", "in_uvw")]
+        )
+        vao.render(moderngl.TRIANGLE_STRIP)
+        vbo.release()
+
+    def _draw_slice_frames(self, quads: list[Any], vp: NDArray[np.float32]) -> None:
+        """Outline each slice, so an all-air plane is still locatable."""
+        import moderngl
+
+        colours = ((0.90, 0.35, 0.35), (0.35, 0.85, 0.45), (0.40, 0.60, 0.95))
+        data: list[float] = []
+        for quad in quads:
+            rgb = colours[quad.axis]
+            # Strip order is (0,1,3,2) around the rectangle, not (0,1,2,3).
+            ring = [quad.world[i] for i in (0, 1, 3, 2)]
+            for index in range(4):
+                data += [*ring[index], *rgb, *ring[(index + 1) % 4], *rgb]
+        arr = np.asarray(data, dtype=np.float32).ravel()
+        vbo = self._ctx.buffer(arr.tobytes())
+        vao = self._ctx.vertex_array(
+            self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
+        )
+        _write(self._flat, "mvp", vp.T.tobytes())
+        _set(self._flat, alpha=0.85)
+        vao.render(moderngl.LINES)
+        vbo.release()
+
+    def _volume_lut(self) -> Any:
+        """The active colour table, from the preset name and the custom band list."""
+        from xraysim.core.volume_lut import resolve_lut
+
+        volume = self.config.volume
+        return resolve_lut(str(volume.lut_preset), volume.lut_bands)
 
     def _draw_gadget(self, node: Any, vp: NDArray[np.float32]) -> None:
         """Source and detector are drawn as simple wire gadgets."""
@@ -2179,9 +2358,69 @@ class GLViewport(QOpenGLWidget):
         self.update()
 
     # ------------------------------------------------------------------ drag and drop
+    # ------------------------------------------------------------------ drops
+    @staticmethod
+    def _dropped_files(mime: QtCore.QMimeData) -> list[str]:
+        """Local file paths this application can open, from a drag's URL list."""
+        from xraysim.core.import_policy import droppable_paths
+
+        if not mime.hasUrls():
+            return []
+        local = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+        return [str(p) for p in droppable_paths([p for p in local if p])]
+
+    def drop_point(self, pos: QtCore.QPointF) -> NDArray[np.float64]:
+        """Where an object dropped at ``pos`` should land (spec v2 section 6.6).
+
+        ``cursor_on_surface`` uses :meth:`_pick_hits` -- the same ray query that decides
+        what the cursor is hovering -- so the object seats on whatever is highlighted
+        rather than on whatever a second, subtly different ray cast happened to find.
+        """
+        from xraysim.core.settings import settings
+
+        # ``import.*`` is not part of the cached viewport snapshot, which covers
+        # ``viewport.*`` only. A drop happens once, so a store lookup costs nothing here.
+        policy = str(settings().get("import.drop_placement"))
+        if policy == "world_origin":
+            return np.zeros(3)
+        if policy == "scene_center":
+            return np.asarray(self.scene.center(), dtype=np.float64)
+        if policy == "volume_origin":
+            for node in self.scene:
+                if isinstance(node, VolumeNode) and node.density.size:
+                    lo, _hi = node.bounds_world()
+                    return np.asarray(lo, dtype=np.float64)
+            return np.zeros(3)
+
+        aspect = self.width() / max(self.height(), 1)
+        origin, direction = self.camera.ray_through_ndc(self._ndc(pos), aspect)
+        if policy == "cursor_on_surface":
+            hits = self._pick_hits(pos)
+            if hits:
+                return origin + direction * hits[0][0]
+            # Nothing under the cursor: fall through to the grid rather than dropping the
+            # object at the camera, which is what a zero distance would do.
+        return self._grid_point(origin, direction)
+
+    def _grid_point(
+        self, origin: NDArray[np.float64], direction: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Where a ray crosses the active grid plane, or the orbit target if it never does."""
+        axis = {"xy": 2, "xz": 1, "yz": 0}.get(str(self.config.grid.plane), 2)
+        if abs(float(direction[axis])) < 1e-9:
+            return np.asarray(self.camera.target, dtype=np.float64)
+        distance = -float(origin[axis]) / float(direction[axis])
+        if distance <= 0.0:
+            # The plane is behind the camera; a negative distance would place the object
+            # behind the viewer, which reads as "the drop did nothing".
+            return np.asarray(self.camera.target, dtype=np.float64)
+        return origin + direction * distance
+
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
-        """Accept material drags from the Material Editor."""
-        if event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
+        """Accept material drags from the Material Editor, and file drops (section 6)."""
+        if event.mimeData().hasFormat(MATERIAL_MIME_TYPE) or self._dropped_files(
+            event.mimeData()
+        ):
             event.setDropAction(QtCore.Qt.DropAction.CopyAction)
             event.accept()
         else:
@@ -2190,7 +2429,13 @@ class GLViewport(QOpenGLWidget):
     def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
         """Highlight the mesh the material would land on."""
         if not event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
-            event.ignore()
+            # A file drop lands wherever the placement policy says, so there is no target
+            # to highlight; it is accepted anywhere inside the viewport.
+            if self._dropped_files(event.mimeData()):
+                event.setDropAction(QtCore.Qt.DropAction.CopyAction)
+                event.accept()
+            else:
+                event.ignore()
             return
         node_id = self._pick_id(event.position())
         node = self.scene.get(node_id or "")
@@ -2214,10 +2459,19 @@ class GLViewport(QOpenGLWidget):
         event.accept()
 
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
-        """Assign the dropped material to the highlighted mesh."""
+        """Assign a dropped material, or import dropped files (sections 6, 10.4)."""
         target = self._drop_target_id
         self._drop_target_id = None
         self.update()
+
+        files = self._dropped_files(event.mimeData())
+        if files:
+            # The widget owns no scene state: the main window turns this into commands,
+            # in one undo group, exactly as it does for the Import Mesh action.
+            self.filesDropped.emit(files, self.drop_point(event.position()))
+            event.acceptProposedAction()
+            return
+
         if target is None or not event.mimeData().hasFormat(MATERIAL_MIME_TYPE):
             event.ignore()
             return
@@ -2340,12 +2594,17 @@ class GLViewport(QOpenGLWidget):
             return "toggle"
         return "replace"
 
-    def _pick_ids(self, pos: QtCore.QPointF) -> list[str]:
-        """All nodes under the cursor, ordered nearest -> farthest.
+    def _pick_hits(self, pos: QtCore.QPointF) -> list[tuple[float, str]]:
+        """``(ray distance, node id)`` for every node under the cursor, nearest first.
 
         A CPU ray-AABB test against world bounds: fast, dependency-free and precise
         enough for selection in a preview. The exact per-pixel answer is available from
         the object-ID buffer, which is what hover highlighting reads.
+
+        The distance is kept, not just the id, because drop placement needs a *point* on
+        the thing under the cursor (section 6.6) and that has to be the same query --
+        picking one object and seating the drop on another is the kind of disagreement
+        two independent ray casts produce.
         """
         aspect = self.width() / max(self.height(), 1)
         origin, direction = self.camera.ray_through_ndc(self._ndc(pos), aspect)
@@ -2361,9 +2620,13 @@ class GLViewport(QOpenGLWidget):
             t_lo = np.nanmax(np.minimum(t0, t1))
             t_hi = np.nanmin(np.maximum(t0, t1))
             if t_hi >= max(t_lo, 0.0):
-                hits.append((float(t_lo), node.node_id))
+                hits.append((float(max(t_lo, 0.0)), node.node_id))
         hits.sort(key=lambda item: item[0])
-        return [node_id for _, node_id in hits]
+        return hits
+
+    def _pick_ids(self, pos: QtCore.QPointF) -> list[str]:
+        """All nodes under the cursor, ordered nearest -> farthest."""
+        return [node_id for _, node_id in self._pick_hits(pos)]
 
     def _pick_next_id(self, pos: QtCore.QPointF) -> str | None:
         """Cycle selection through all ray hits on repeated clicks.

@@ -16,6 +16,7 @@ declare ``widget=`` in the schema and are routed to a registered factory here.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -39,9 +40,15 @@ from xraysim.core.settings import (
     save_preferences,
     settings,
 )
+from xraysim.core.volume_lut import TissueBand
 from xraysim.gui.widgets.numeric import IntSpin, NumericField, ScrubSlider
 
-__all__ = ["MODIFIED_MARKER", "PreferencesDialog", "open_preferences"]
+__all__ = [
+    "MODIFIED_MARKER",
+    "LUTBandEditor",
+    "PreferencesDialog",
+    "open_preferences",
+]
 
 logger = get_logger(__name__)
 
@@ -504,6 +511,8 @@ def _connect_editor(
         editor.vectorChanged.connect(lambda v: on_change(spec, v))
     elif isinstance(editor, PathEditor):
         editor.pathChanged.connect(lambda v: on_change(spec, v))
+    elif isinstance(editor, LUTBandEditor):
+        editor.bandsChanged.connect(lambda v: on_change(spec, v))
     elif isinstance(editor, QtWidgets.QLineEdit):
         editor.editingFinished.connect(lambda: on_change(spec, editor.text()))
 
@@ -522,6 +531,8 @@ def _set_editor_value(editor: QtWidgets.QWidget, spec: FieldSpec, value: Any) ->
         editor.set_vector(tuple(value))
     elif isinstance(editor, PathEditor):
         editor.set_path(str(value))
+    elif isinstance(editor, LUTBandEditor):
+        editor.set_bands(value)
     elif isinstance(editor, QtWidgets.QLineEdit):
         editor.setText(str(value))
     _ = spec
@@ -640,6 +651,207 @@ class PathEditor(QtWidgets.QWidget):
             self.pathChanged.emit(chosen)
 
 
+# --------------------------------------------------------------------------- volume LUT
+class LUTBandEditor(QtWidgets.QWidget):
+    """The band table for ``viewport.volume.lut_bands`` (spec v2 section 3.8).
+
+    Every edit emits a *new* list of records rather than mutating the stored one in place.
+    The list lives in the settings store, the store is what the scene file is written
+    from, and a widget that edited it directly would produce a scene whose colours depend
+    on whether the Preferences dialog happened to be open.
+
+    Invalid input is refused per cell and the previous value restored, rather than
+    accepted and rejected later at load time -- a band with ``hu_min`` above ``hu_max``
+    has no sensible interpretation and there is no reason to let it be typed.
+    """
+
+    bandsChanged = QtCore.Signal(list)
+
+    COLUMNS = ("Tissue", "HU min", "HU max", "Colour", "Opacity")
+
+    def __init__(
+        self, bands: Any = (), parent: QtWidgets.QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        from xraysim.core.volume_lut import bands_from_records
+
+        self._bands: list[TissueBand] = list(bands_from_records(bands))
+        self._loading = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self.preview = QtWidgets.QLabel()
+        self.preview.setFixedHeight(18)
+        self.preview.setToolTip("The mapping as it will be sampled, low HU on the left")
+        layout.addWidget(self.preview)
+
+        self.table = QtWidgets.QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
+        self.table.verticalHeader().setVisible(False)
+        self.table.setMinimumHeight(150)
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.table.itemChanged.connect(self._on_item_changed)
+        layout.addWidget(self.table, 1)
+
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.setSpacing(4)
+        for text, slot, tip in (
+            ("Add", self._add_band, "Append a band above the current top HU"),
+            ("Remove", self._remove_band, "Delete the selected band"),
+            ("Load preset...", self._load_preset, "Start from a shipped mapping"),
+        ):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(slot)
+            button.setToolTip(tip)
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        self._reload()
+
+    # ------------------------------------------------------------------ value
+    def bands(self) -> list[dict[str, Any]]:
+        """The current bands as JSON records."""
+        from xraysim.core.volume_lut import bands_to_records
+
+        return bands_to_records(self._bands)
+
+    def set_bands(self, records: Any) -> None:
+        """Replace the table without emitting (used by reset and preferences import)."""
+        from xraysim.core.volume_lut import bands_from_records
+
+        self._bands = list(bands_from_records(records))
+        self._reload()
+
+    def _emit(self) -> None:
+        self._reload()
+        self.bandsChanged.emit(self.bands())
+
+    # ------------------------------------------------------------------ display
+    def _reload(self) -> None:
+        """Rebuild the table and the preview strip from :attr:`_bands`."""
+        self._loading = True
+        try:
+            self.table.setRowCount(len(self._bands))
+            for row, band in enumerate(self._bands):
+                for column, text in enumerate(
+                    (band.name, f"{band.hu_min:g}", f"{band.hu_max:g}")
+                ):
+                    self.table.setItem(row, column, QtWidgets.QTableWidgetItem(text))
+                swatch = ColorButton(band.color)
+                swatch.colorChanged.connect(
+                    lambda value, at=row: self._set_color(at, value)
+                )
+                self.table.setCellWidget(row, 3, swatch)
+                self.table.setItem(
+                    row, 4, QtWidgets.QTableWidgetItem(f"{band.opacity:.2f}")
+                )
+        finally:
+            self._loading = False
+        self._draw_preview()
+
+    def _draw_preview(self) -> None:
+        """A gradient strip of the mapping, so the numbers have a picture beside them."""
+        from xraysim.core.volume_lut import VolumeLUT
+
+        width = max(self.preview.width(), 240)
+        image = QtGui.QImage(width, 1, QtGui.QImage.Format.Format_RGB32)
+        if not self._bands:
+            image.fill(QtGui.QColor("#202020"))
+        else:
+            rgba = VolumeLUT(name="preview", bands=tuple(self._bands)).to_texture(
+                size=width
+            )
+            for x in range(width):
+                r, g, b, a = (float(v) for v in rgba[x])
+                # Composited over a dark background, so a low-opacity band reads as faint
+                # rather than as its full colour -- which is what it will look like.
+                colour = QtGui.QColor(
+                    round(255 * (r * a + 0.08 * (1 - a))),
+                    round(255 * (g * a + 0.08 * (1 - a))),
+                    round(255 * (b * a + 0.09 * (1 - a))),
+                )
+                image.setPixelColor(x, 0, colour)
+        self.preview.setPixmap(
+            QtGui.QPixmap.fromImage(image).scaled(
+                width, 18, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio
+            )
+        )
+
+    # ------------------------------------------------------------------ editing
+    def _on_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
+        """Validate one cell, keep it or put the old value back."""
+        if self._loading:
+            return
+        row, column = item.row(), item.column()
+        if not 0 <= row < len(self._bands):
+            return
+        band = self._bands[row]
+        text = item.text().strip()
+        try:
+            if column == 0:
+                replacement = dataclasses.replace(band, name=text or "Band")
+            elif column == 1:
+                replacement = dataclasses.replace(band, hu_min=float(text))
+            elif column == 2:
+                replacement = dataclasses.replace(band, hu_max=float(text))
+            elif column == 4:
+                replacement = dataclasses.replace(band, opacity=float(text))
+            else:
+                return
+        except (ValueError, TypeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Invalid band", str(exc))
+            self._reload()
+            return
+        self._bands[row] = replacement
+        self._bands.sort(key=lambda b: b.hu_min)
+        self._emit()
+
+    def _set_color(self, row: int, value: str) -> None:
+        if not 0 <= row < len(self._bands):
+            return
+        self._bands[row] = dataclasses.replace(self._bands[row], color=value)
+        self._emit()
+
+    def _add_band(self) -> None:
+        """Append a band starting where the table currently ends."""
+        start = self._bands[-1].hu_max if self._bands else -1024.0
+        self._bands.append(
+            TissueBand(
+                name="New band",
+                hu_min=float(start),
+                hu_max=float(start) + 100.0,
+                color="#c0c0c0",
+                opacity=0.5,
+            )
+        )
+        self._emit()
+
+    def _remove_band(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._bands):
+            del self._bands[row]
+            self._emit()
+
+    def _load_preset(self) -> None:
+        """Copy a shipped preset's bands in as a starting point."""
+        from xraysim.core.volume_lut import LUT_PRESETS
+
+        name, accepted = QtWidgets.QInputDialog.getItem(
+            self, "Load preset", "Copy the bands of:", list(LUT_PRESETS), 0, False
+        )
+        if not accepted or name not in LUT_PRESETS:
+            return
+        self._bands = list(LUT_PRESETS[name].bands)
+        self._emit()
+
+
 # --------------------------------------------------------------------------- keymap
 class KeymapEditor(QtWidgets.QWidget):
     """Rebind shortcuts; conflicts are refused with the owning action named (section 5.7)."""
@@ -728,32 +940,14 @@ class KeymapEditor(QtWidgets.QWidget):
         self._reload()
 
 
-CUSTOM_EDITORS: dict[str, EditorFactory] = {}
+CUSTOM_EDITORS: dict[str, EditorFactory] = {
+    "volume_lut": lambda _spec, value: LUTBandEditor(value),
+}
 """Per-field editor overrides, keyed by the schema's ``widget=`` name.
 
-The transfer function and the keymap live in their own panels, so their schema entries
-declare a widget name that routes here rather than getting a generic editor.
+A ``Kind.LIST`` setting has no generic editor -- the fallback is a read-only "N entries"
+label -- so anything list-shaped that a user is meant to edit registers here.
 """
-
-
-def _register_placeholder(name: str, message: str) -> None:
-    """Register an editor that points at the panel which really owns the setting."""
-
-    def factory(_spec: FieldSpec, _value: Any) -> QtWidgets.QWidget:
-        label = QtWidgets.QLabel(message)
-        from xraysim.gui.theme import set_label_role
-
-        set_label_role(label, "muted")
-        label.setWordWrap(True)
-        return label
-
-    CUSTOM_EDITORS[name] = factory
-
-
-_register_placeholder(
-    "transfer_function", "Edited in the Volume panel's transfer-function editor."
-)
-_register_placeholder("keymap", "Edited on the Keymap page of this dialog.")
 
 
 def open_preferences(parent: QtWidgets.QWidget | None = None) -> PreferencesDialog:

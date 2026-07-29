@@ -98,6 +98,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """Menu actions by keymap action id, so a rebind can be applied without a restart."""
 
         self.preferences_dialog: Any = None
+        self._import_warning: Any = None
+        """The last non-modal import warning, kept so it outlives the drop that raised it."""
         self._sync_scene_settings(self.scene)
 
         self.setWindowTitle("xraysim")
@@ -460,6 +462,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.cameraChanged.connect(self._update_status)
         self.viewport.contextMenuRequested.connect(self.show_viewport_menu)
         self.viewport.materialDropped.connect(self.assign_material)
+        self.viewport.filesDropped.connect(self.import_dropped_files)
         self.viewport.deleteRequested.connect(self.delete_selected)
         self.viewport.cloneRequested.connect(self.clone_selected)
         self.viewport.renameRequested.connect(self.rename_selected)
@@ -1170,6 +1173,243 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.critical(self, "Import failed", f"{path}:\n{exc}")
         self.on_scene_edited()
         self.viewport.zoom_extents(all_objects=True)
+
+    # ------------------------------------------------------------------ drag and drop
+    def import_dropped_files(self, paths: Any, point: Any = None) -> None:
+        """Import files dragged into the viewport (spec v2 section 6).
+
+        One drop is **one undo entry**, however many files and however many objects each
+        of them turns into: the gesture the user made was "put these in the scene", and
+        that is the thing they will want to take back.
+
+        A dropped scene file is not an import at all -- it replaces everything -- so it
+        is handled separately and never mixed into a multi-file drop.
+        """
+        from xraysim.core.import_policy import classify_path
+        from xraysim.gui.dialogs.import_options import (
+            DropImportOptions,
+            ImportOptionsDialog,
+        )
+
+        chosen = [Path(p) for p in (paths or [])]
+        if not chosen:
+            return
+
+        scenes = [p for p in chosen if classify_path(p) == "scene"]
+        if scenes:
+            if len(chosen) > 1:
+                QtWidgets.QMessageBox.information(
+                    self, "Import",
+                    "A scene file replaces the whole scene, so it cannot be dropped "
+                    "together with objects to import. Drop it on its own.",
+                )
+                return
+            self._open_dropped_scene(scenes[0])
+            return
+
+        options = DropImportOptions.from_settings()
+        suggested = self._suggest_axis_convention(chosen, options)
+        from xraysim.core.settings import settings
+
+        if bool(settings().get("import.ask_every_time")):
+            dialog = ImportOptionsDialog(chosen, options, suggested, parent=self)
+            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                return
+            options = dialog.options()
+        elif suggested is not None:
+            # Never applied silently, even with prompting off: the heuristic reads a
+            # bounding box, and a wrong answer mirrors anatomy.
+            logger.info(
+                "the dropped geometry looks Y-up; import.axis_convention is %r and was "
+                "left alone. Set it explicitly if the model arrives lying down.",
+                options.axis_convention,
+            )
+
+        placed = 0
+        with self.stack.group(f"Import {len(chosen)} file(s)"):
+            for path in chosen:
+                try:
+                    placed += self._import_one_dropped(path, options, point)
+                except Exception as exc:
+                    logger.exception("drop import failed: %s", path)
+                    QtWidgets.QMessageBox.critical(
+                        self, "Import failed", f"{path.name}:\n{exc}"
+                    )
+        if not placed:
+            return
+
+        self._remember_dir("last_mesh_dir", str(chosen[0]))
+        self.on_scene_edited()
+        self.status_message.setText(
+            f"Imported {placed} object(s) from {len(chosen)} file(s)"
+        )
+
+    def _open_dropped_scene(self, path: Path) -> None:
+        """A dropped ``.json`` replaces the scene, with a confirmation first."""
+        answer = QtWidgets.QMessageBox.question(
+            self, "Open scene",
+            f"Replace the current scene with {path.name}?",
+            QtWidgets.QMessageBox.StandardButton.Open
+            | QtWidgets.QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Open:
+            return
+        try:
+            self._swap_scene(load_scene(path))
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Could not open scene", str(exc))
+            return
+        self._remember_dir("last_scene_dir", str(path))
+
+    def _suggest_axis_convention(self, paths: list[Path], options: Any) -> str | None:
+        """Peek at the first mesh's proportions to pre-select an axis convention.
+
+        Reads one file's bounding box, not all of them: this is a hint for a dialog, and
+        parsing a folder of meshes twice to fill in a combo box is not worth the wait.
+        """
+        from xraysim.core.import_policy import classify_path, detect_axis_convention
+
+        if options.axis_convention != "as_authored":
+            return None
+        first = next((p for p in paths if classify_path(p) == "mesh"), None)
+        if first is None:
+            return None
+        try:
+            import trimesh
+
+            loaded = trimesh.load(str(first), process=False, force="mesh")
+            bounds = np.asarray(loaded.bounds, dtype=np.float64)
+            if bounds.shape != (2, 3):
+                # An unreadable file loads to something with no bounds at all. This is a
+                # hint for a combo box; the real error belongs to the import itself.
+                return None
+            return detect_axis_convention(bounds[0], bounds[1])
+        except Exception as exc:
+            logger.debug("could not pre-read %s for an axis hint: %s", first.name, exc)
+            return None
+
+    def _import_one_dropped(self, path: Path, options: Any, point: Any) -> int:
+        """Import one dropped file inside the caller's undo group. Returns node count."""
+        from xraysim.core.import_policy import classify_path
+
+        kind = classify_path(path)
+        if kind == "volume":
+            return self._import_dropped_volume(path, options, point)
+        if kind == "mesh":
+            return self._import_dropped_mesh(path, options, point)
+        return 0
+
+    def _import_dropped_mesh(self, path: Path, options: Any, point: Any) -> int:
+        """Load, rotate, place, check the size, and add -- as commands."""
+        from xraysim.core.import_policy import apply_axis_convention, judge_scale
+        from xraysim.core.settings import settings
+        from xraysim.geometry.mesh_io import MeshImportOptions, load_mesh_file
+
+        nodes = load_mesh_file(
+            path,
+            MeshImportOptions(
+                scale_to_mm=float(options.scale_to_mm),
+                default_material=options.default_material,
+                repair=bool(options.run_mesh_repair),
+            ),
+        )
+        if not nodes:
+            return 0
+
+        for node in nodes:
+            if options.axis_convention != "as_authored":
+                node.vertices = apply_axis_convention(
+                    node.vertices, options.axis_convention
+                ).astype(node.vertices.dtype)
+                node.metadata["axis_convention"] = options.axis_convention
+
+        # One diagonal for the whole file: the user dropped a model, not a set of
+        # unrelated parts, and warning once per group of an OBJ would be forty warnings.
+        lo = np.min([np.asarray(n.vertices).min(axis=0) for n in nodes], axis=0)
+        hi = np.max([np.asarray(n.vertices).max(axis=0) for n in nodes], axis=0)
+        verdict = judge_scale(
+            float(np.linalg.norm(hi - lo)),
+            float(settings().get("import.plausible_min_mm")),
+            float(settings().get("import.plausible_max_mm")),
+        )
+        if not verdict:
+            from xraysim.gui.dialogs.import_options import warn_non_modally
+
+            self._import_warning = warn_non_modally(
+                self, f"Check the scale of {path.name}", verdict.message
+            )
+
+        offset = self._drop_offset(point, lo, hi)
+        for node in nodes:
+            name = (
+                options.default_material
+                if options.material_strategy == "single"
+                else node.metadata.get("material_name", options.default_material)
+            )
+            node.material_index = self.scene.materials.ensure(name)
+            node.priority = int(options.default_priority)
+            node.transform.translation = node.transform.translation + offset
+            self.stack.execute(AddNodeCommand(node))
+
+        if options.material_strategy == "prompt":
+            self._flag_guessed_materials(path, nodes)
+        return len(nodes)
+
+    def _flag_guessed_materials(self, path: Path, nodes: list[Any]) -> None:
+        """Name the objects whose material was a fallback, not an inference.
+
+        The 'prompt' strategy's whole value: a wrong *inferred* material is visible in the
+        name, a wrong *default* one is not -- it silently makes bone out of soft tissue at
+        the attenuation stage, where nothing in the viewport shows it.
+        """
+        from xraysim.gui.dialogs.import_options import warn_non_modally
+
+        guessed = [n.name for n in nodes if not n.metadata.get("material_inferred")]
+        if not guessed:
+            return
+        shown = ", ".join(guessed[:8])
+        more = "" if len(guessed) <= 8 else f", and {len(guessed) - 8} more"
+        self._import_warning = warn_non_modally(
+            self,
+            f"Check the materials in {path.name}",
+            f"No naming rule matched {len(guessed)} object(s), so each took the default "
+            f"material: {shown}{more}.",
+        )
+
+    def _import_dropped_volume(self, path: Path, options: Any, point: Any) -> int:
+        """Volumes carry their own units and orientation, so only placement applies."""
+        from xraysim.geometry.hu_map import hu_maps
+        from xraysim.geometry.volume_io import VolumeImportOptions, load_volume
+
+        chosen_map = hu_maps.get(options.hu_map) or hu_maps["schneider_default"]
+        indices = {
+            n: self.scene.materials.ensure(n) for n in chosen_map.material_names
+        }
+        node, _raw = load_volume(
+            path, VolumeImportOptions(hu_map=chosen_map), material_indices=indices
+        )
+        # Below meshes by default, so an implant mesh overrides CT voxels (section 6.3).
+        node.priority = -1
+        lo, hi = node.bounds_local()
+        node.transform.translation = node.transform.translation + self._drop_offset(
+            point, lo, hi
+        )
+        self.stack.execute(AddNodeCommand(node))
+        return 1
+
+    @staticmethod
+    def _drop_offset(point: Any, lo: Any, hi: Any) -> np.ndarray:
+        """Translation that seats an object's base at the drop point.
+
+        The *base*, not the centre: everything dropped onto the grid or onto a surface is
+        being stood on it, and centring would bury half of it.
+        """
+        if point is None:
+            return np.zeros(3)
+        lo = np.asarray(lo, dtype=np.float64)
+        hi = np.asarray(hi, dtype=np.float64)
+        base = np.array([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]])
+        return np.asarray(point, dtype=np.float64) - base
 
     def _ask_volume_path(self) -> str:
         """Ask for a NIfTI file or a DICOM directory, whichever the user has.

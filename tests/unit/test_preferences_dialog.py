@@ -7,6 +7,7 @@ from the schema and then asked whether it produced an editor for every declarati
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from xraysim.gui.dialogs.preferences import (
     MODIFIED_MARKER,
     ColorButton,
     KeymapEditor,
+    LUTBandEditor,
     PreferencesDialog,
     VectorEditor,
 )
@@ -87,12 +89,12 @@ class TestGeneration:
         assert dialog._editors["viewport.aa.mode"].toolTip() == spec.tooltip
 
     def test_settings_with_a_custom_widget_are_routed_to_it(self, dialog) -> None:  # type: ignore[no-untyped-def]
-        spec = dialog.store.spec("app.keymap")
-        assert spec.widget == "keymap"
+        spec = dialog.store.spec("viewport.volume.lut_bands")
+        assert spec.widget == "volume_lut"
         editor = dialog._editors[spec.path]
-        # Routed to the registered editor rather than the combo box its ENUM kind
-        # would otherwise have produced.
-        assert not isinstance(editor, QtWidgets.QComboBox)
+        # Routed to the registered editor rather than the read-only "N entries" label
+        # its LIST kind would otherwise have produced.
+        assert isinstance(editor, LUTBandEditor)
 
 
 class TestLiveApply:
@@ -149,13 +151,94 @@ class TestLiveApply:
         assert dialog.store.get("viewport.aa.msaa_samples") == 4
 
     def test_restart_required_fields_show_a_notice(self, dialog) -> None:  # type: ignore[no-untyped-def]
-        path = "viewport.performance.vsync"
-        assert dialog.store.spec(path).requires_restart
-        editor = dialog._editors[path]
-        assert isinstance(editor, QtWidgets.QCheckBox)
-        editor.setChecked(False)
+        """No shipped setting needs a restart today, so the flag is exercised directly.
+
+        The mechanism is declared in section 5.6 and must keep working for the first
+        setting that does need it; pinning it to whichever path happens to carry the
+        flag is what made this test rot when VSync was removed.
+        """
+        spec = dataclasses.replace(
+            dialog.store.spec("viewport.grid.visible"), requires_restart=True
+        )
+        dialog._on_editor_changed(spec, False)
         assert not dialog.restart_notice.isHidden()
-        assert "VSync" in dialog.restart_notice.text()
+        assert spec.label in dialog.restart_notice.text()
+
+
+class TestLUTBandEditor:
+    """Section 3.8: the band table for a custom HU-to-colour mapping."""
+
+    @pytest.fixture
+    def editor(self, qapp):  # type: ignore[no-untyped-def]
+        from xraysim.core.volume_lut import LUT_PRESETS, bands_to_records
+
+        return LUTBandEditor(bands_to_records(LUT_PRESETS["CT-Bone"].bands))
+
+    def test_it_shows_a_row_per_band(self, editor) -> None:  # type: ignore[no-untyped-def]
+        from xraysim.core.volume_lut import LUT_PRESETS
+
+        assert editor.table.rowCount() == len(LUT_PRESETS["CT-Bone"].bands)
+        assert editor.table.item(0, 0).text() == "Air"
+
+    def test_editing_a_cell_emits_a_new_list(self, editor) -> None:  # type: ignore[no-untyped-def]
+        """A *new* list: the stored one is what the scene file is written from."""
+        emitted: list[list] = []
+        editor.bandsChanged.connect(emitted.append)
+        before = editor.bands()
+
+        editor.table.item(0, 0).setText("Ambient air")
+
+        assert emitted, "editing a cell emitted nothing"
+        assert emitted[-1][0]["name"] == "Ambient air"
+        assert before[0]["name"] == "Air", "the previous list was mutated in place"
+
+    def test_an_unparseable_number_is_refused_and_reverted(
+        self, editor, monkeypatch: pytest.MonkeyPatch
+    ) -> None:  # type: ignore[no-untyped-def]
+        warned: list[str] = []
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox, "warning", lambda *a, **k: warned.append(str(a[2]))
+        )
+        editor.table.item(0, 1).setText("not a number")
+        assert warned
+        assert editor.bands()[0]["hu_min"] == -1024.0
+
+    def test_an_inverted_interval_is_refused(
+        self, editor, monkeypatch: pytest.MonkeyPatch
+    ) -> None:  # type: ignore[no-untyped-def]
+        warned: list[str] = []
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox, "warning", lambda *a, **k: warned.append(str(a[2]))
+        )
+        editor.table.item(0, 2).setText("-5000")  # hu_max below hu_min
+        assert warned
+        assert editor.bands()[0]["hu_max"] == -950.0
+
+    def test_bands_are_kept_in_hu_order(self, editor) -> None:  # type: ignore[no-untyped-def]
+        """The sampler needs them ordered, so the editor never lets them drift."""
+        editor.table.item(0, 1).setText("2500")
+        editor.table.item(0, 2).setText("2900")
+        hu_mins = [b["hu_min"] for b in editor.bands()]
+        assert hu_mins == sorted(hu_mins)
+
+    def test_add_and_remove(self, editor) -> None:  # type: ignore[no-untyped-def]
+        before = len(editor.bands())
+        editor._add_band()
+        assert len(editor.bands()) == before + 1
+        editor.table.setCurrentCell(0, 0)
+        editor._remove_band()
+        assert len(editor.bands()) == before
+
+    def test_an_empty_editor_still_renders_a_preview(self, qapp) -> None:  # type: ignore[no-untyped-def]
+        """The default value is an empty list; the widget must not need bands to exist."""
+        empty = LUTBandEditor([])
+        assert empty.table.rowCount() == 0
+        assert empty.preview.pixmap() is not None
+
+    def test_it_is_wired_to_the_store_through_the_dialog(self, dialog) -> None:  # type: ignore[no-untyped-def]
+        editor = dialog._editors["viewport.volume.lut_bands"]
+        editor._add_band()
+        assert dialog.store.get("viewport.volume.lut_bands") == editor.bands()
 
 
 class TestSearch:
@@ -290,19 +373,25 @@ class TestMainWindowIntegration:
         from xraysim.core.settings import Layer, settings
         from xraysim.gui.main_window import MainWindow, _default_scene
 
+        bands = [
+            {"name": "Air", "hu_min": -1024.0, "hu_max": -900.0,
+             "color": "#000000", "opacity": 0.0},
+            {"name": "Tumour", "hu_min": -900.0, "hu_max": 200.0,
+             "color": "#ff00ff", "opacity": 0.8},
+        ]
         window = MainWindow()
         try:
             store = settings()
-            store.set("viewport.volume.window", 350.0, layer=Layer.SCENE)
+            store.set("viewport.volume.lut_bands", bands, layer=Layer.SCENE)
             window._capture_scene_settings()
             path = save_scene(window.scene, tmp_path / "scene.json")
 
             # A different scene must not inherit the first one's overrides.
             window._swap_scene(_default_scene())
-            assert store.get("viewport.volume.window") == 1500.0
+            assert store.get("viewport.volume.lut_bands") == []
 
             window._swap_scene(load_scene(path))
-            assert store.get("viewport.volume.window") == 350.0
+            assert store.get("viewport.volume.lut_bands") == bands
         finally:
             window.close()
             window.deleteLater()

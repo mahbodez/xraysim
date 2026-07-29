@@ -155,6 +155,201 @@ class TestVolumeImport:
         assert not opened
 
 
+class TestVolumePreviewBadge:
+    """Section 3.7: nobody may mistake the coloured preview for a radiograph."""
+
+    @staticmethod
+    def _with_volume(window: MainWindow) -> VolumeNode:
+        node = VolumeNode(
+            name="phantom",
+            density=np.full((4, 4, 4), 1.0, np.float16),
+            material=np.zeros((4, 4, 4), np.uint8),
+        )
+        window.scene.add_node(node)
+        return node
+
+    def test_no_badge_in_bounding_box_mode(self, window: MainWindow) -> None:
+        from xraysim.core.settings import settings
+
+        self._with_volume(window)
+        settings().set("viewport.volume.mode", "bbox")
+        assert window.viewport._preview_badge_text() == ""
+
+    def test_the_badge_names_the_mode_and_the_preset(self, window: MainWindow) -> None:
+        from xraysim.core.settings import settings
+
+        self._with_volume(window)
+        settings().set("viewport.volume.mode", "slices")
+        settings().set("viewport.volume.lut_preset", "CT-Bone")
+        text = window.viewport._preview_badge_text()
+        assert "slices" in text
+        assert "CT-Bone" in text
+        assert "not a render" in text
+
+    def test_a_scene_with_no_volume_shows_no_badge(self, window: MainWindow) -> None:
+        """The default scene has a water phantom mesh, not a voxel volume."""
+        from xraysim.core.settings import settings
+
+        settings().set("viewport.volume.mode", "slices")
+        assert not any(isinstance(n, VolumeNode) for n in window.scene)
+        assert window.viewport._preview_badge_text() == ""
+
+    def test_a_hidden_volume_shows_no_badge(self, window: MainWindow) -> None:
+        from xraysim.core.settings import settings
+
+        node = self._with_volume(window)
+        node.visible = False
+        settings().set("viewport.volume.mode", "slices")
+        assert window.viewport._preview_badge_text() == ""
+
+    def test_the_lut_follows_the_preset_setting(self, window: MainWindow) -> None:
+        from xraysim.core.settings import settings
+        from xraysim.core.volume_lut import LUT_PRESETS
+
+        settings().set("viewport.volume.lut_preset", "CT-Soft-Tissue")
+        assert window.viewport._volume_lut() is LUT_PRESETS["CT-Soft-Tissue"]
+
+    def test_custom_bands_reach_the_viewport_without_a_reload(
+        self, window: MainWindow
+    ) -> None:
+        """Switching the mapping must recolour, not re-import."""
+        from xraysim.core.settings import Layer, settings
+        from xraysim.core.volume_lut import CUSTOM_LUT_NAME
+
+        settings().set("viewport.volume.lut_preset", CUSTOM_LUT_NAME)
+        settings().set(
+            "viewport.volume.lut_bands",
+            [
+                {"name": "Air", "hu_min": -1024.0, "hu_max": -900.0,
+                 "color": "#000000", "opacity": 0.0},
+                {"name": "Everything", "hu_min": -900.0, "hu_max": 3000.0,
+                 "color": "#00ff88", "opacity": 0.5},
+            ],
+            layer=Layer.SCENE,
+        )
+        lut = window.viewport._volume_lut()
+        assert lut.name == CUSTOM_LUT_NAME
+        assert [b.name for b in lut.bands] == ["Air", "Everything"]
+
+
+class TestVolumePreviewRendering:
+    """The GL path, on whatever driver the test machine has.
+
+    Skipped rather than failed where there is no context: a headless CI box has nothing
+    to say about whether a 3D texture uploads, and pretending otherwise would make the
+    suite red for a reason unrelated to the change under test.
+    """
+
+    @pytest.fixture
+    def volume_window(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> MainWindow:
+        from xraysim.core.settings import settings
+
+        if window.viewport._ctx is None:
+            pytest.skip("no OpenGL context on this machine")
+        # A ramp, so the LUT has something to distinguish rather than one flat colour.
+        density = np.linspace(0.0, 2.0, 16 * 16 * 16, dtype=np.float32)
+        window.scene.add_node(
+            VolumeNode(
+                name="ramp",
+                density=density.reshape(16, 16, 16).astype(np.float16),
+                material=np.zeros((16, 16, 16), np.uint8),
+                spacing_mm=np.array([2.0, 2.0, 2.0]),
+            )
+        )
+        settings().set("viewport.volume.mode", "slices")
+        window.viewport.update()
+        window.viewport.repaint()
+        qapp.processEvents()
+        return window
+
+    def test_the_slice_shader_compiles(self, volume_window: MainWindow) -> None:
+        assert volume_window.viewport._slice_prog is not None
+
+    def test_the_volume_is_uploaded_as_a_3d_texture(
+        self, volume_window: MainWindow
+    ) -> None:
+        cache = volume_window.viewport._volumes
+        assert cache.volumes, "no volume texture was built"
+        texture = next(iter(cache.volumes.values()))
+        assert texture.shape_zyx == (16, 16, 16)
+        assert texture.density_hi > texture.density_lo
+
+    def test_a_palette_is_built_for_the_active_lut(
+        self, volume_window: MainWindow
+    ) -> None:
+        from xraysim.gui.viewport.volume_preview import LUT_TEXELS
+
+        palette = volume_window.viewport._volumes.lut_texture
+        assert palette is not None
+        assert palette.size == (LUT_TEXELS, 1)
+
+    def test_the_offscreen_path_survived_the_volume_pass(
+        self, volume_window: MainWindow
+    ) -> None:
+        """``paintGL`` catches everything and degrades; that must not have happened."""
+        assert not volume_window.viewport._offscreen_disabled
+
+    def test_switching_the_preset_does_not_re_upload_the_volume(
+        self, volume_window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """Recolouring rebuilds a 1024-texel strip, not a 3D texture."""
+        from xraysim.core.settings import settings
+
+        viewport = volume_window.viewport
+        before = next(iter(viewport._volumes.volumes.values())).texture
+
+        settings().set("viewport.volume.lut_preset", "CT-Bone")
+        viewport.repaint()
+        qapp.processEvents()
+
+        assert next(iter(viewport._volumes.volumes.values())).texture is before
+
+    def test_bounding_box_mode_builds_no_textures(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.core.settings import settings
+
+        if window.viewport._ctx is None:
+            pytest.skip("no OpenGL context on this machine")
+        window.scene.add_node(
+            VolumeNode(
+                name="ramp",
+                density=np.full((8, 8, 8), 1.0, np.float16),
+                material=np.zeros((8, 8, 8), np.uint8),
+            )
+        )
+        settings().set("viewport.volume.mode", "bbox")
+        window.viewport.repaint()
+        qapp.processEvents()
+        assert not window.viewport._volumes.volumes
+
+    def test_orientation_labels_are_collected_for_the_overlay(
+        self, volume_window: MainWindow
+    ) -> None:
+        assert len(volume_window.viewport._volume_label_points) == 6
+
+    def test_the_direct_fallback_path_also_draws_volumes(
+        self, volume_window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        """The fallback has only ever been exercised deliberately, never by a driver.
+
+        It matters here because the slice pass turns depth writes off, and moderngl puts
+        ``depth_mask`` on the framebuffer -- which is a different object in this path.
+        """
+        viewport = volume_window.viewport
+        viewport._volumes.forget()
+        viewport.targets.release()
+        viewport._offscreen_disabled = True
+        try:
+            viewport.repaint()
+            qapp.processEvents()
+            assert viewport._volumes.volumes, "the fallback drew no volume"
+        finally:
+            viewport._offscreen_disabled = False
+
+
 class TestMaterialDragAndDrop:
     def test_mime_payload_round_trips(self) -> None:
         mime = material_mime_data("Aluminium")

@@ -16,9 +16,14 @@ A setting belongs to exactly one tier.
 
 | Tier | Lives in | Examples |
 |---|---|---|
-| **Application preferences** | `<config>/preferences.json` | theme, anti-aliasing, navigation sensitivity, keymap, import defaults |
-| **Scene settings** | the `.json` scene file, under `"settings"` | viewport display state, window/level, crop boxes, transfer functions |
+| **Application preferences** | `<config>/preferences.json` | theme, anti-aliasing, navigation sensitivity, import defaults |
+| **Scene settings** | the `.json` scene file, under `"settings"` | slice positions, crop boxes, custom volume colour bands |
 | **Session state** | `<config>/session.json` (plus `QSettings` for window geometry only) | last-used directories, recent files |
+
+The keymap is the exception to "everything is a setting": it lives in its own
+`<config>/keymap.json`, because a table of several dozen action-to-sequence bindings is
+not a *value* and had nothing useful to say through the generated dialog. See
+[Keymap](#keymap).
 
 `<config>` is the platform config directory — `%APPDATA%\xraysim` on Windows,
 `~/Library/Application Support/xraysim` on macOS, `$XDG_CONFIG_HOME/xraysim` on Linux.
@@ -74,7 +79,7 @@ The dotted path is upper-cased with `__` for the separator:
 ## CLI flags
 
 ```
-xraysim --set viewport.aa.mode=fxaa --set viewport.aa.render_scale=1.5 render scene.json
+xraysim --set viewport.aa.mode=off --set viewport.volume.mode=bbox render scene.json
 xraysim --no-config selfcheck        # ignore the preferences file entirely
 ```
 
@@ -92,7 +97,7 @@ are session state and live in the GUI layer.
 {
   "schema_version": 1,
   "viewport": {
-    "aa": { "mode": "fxaa", "msaa_samples": 8 },
+    "aa": { "mode": "msaa", "msaa_samples": 8 },
     "grid": { "spacing_mm": 25.0 }
   }
 }
@@ -174,6 +179,40 @@ API.
 
 ---
 
+## What is declared
+
+108 settings, in these groups. The schema is the reference; this is the map.
+
+| Group | Covers | Where it is read |
+|---|---|---|
+| `viewport.aa.*` | MSAA sample count, interactive downgrade | `viewport/gl_viewport.py` |
+| `viewport.shading.*` | shading mode, ambient, light rig, backface culling, two-sided | `viewport/gl_viewport.py`, toolbar and command panel |
+| `viewport.color.*` | sRGB output, object colours | `viewport/gl_viewport.py` |
+| `viewport.background.*` | solid or gradient, ground plane | `viewport/gl_viewport.py` |
+| `viewport.grid.*` | plane, spacing, subdivisions, adaptive fading, colours | `viewport/shaders.py` (analytic grid) |
+| `viewport.helpers.*` | pivots, world axes, ViewCube, safe frame, stats overlay, mode badge | `viewport/gl_viewport.py` |
+| `viewport.camera.*` | FOV, clipping, sensitivities, orbit focal point | `viewport/camera.py` via `_apply_camera_config` |
+| `viewport.selection.*` | selection/hover colours, outline style and width, occluded outlines, gizmo size | outline pass, `gizmos/transform_gizmo.py` |
+| `viewport.performance.*` | interactive render scale, X-ray preview scale | `viewport/gl_viewport.py`, `panels/render_view.py` |
+| `viewport.volume.*` | preview mode, colour LUT, slices, crop box, orientation labels | `viewport/volume_preview.py` |
+| `import.*` | drop placement, unit scale, plausibility bounds, axis convention, materials, repair, HU map | `main_window.py`, `dialogs/import_options.py` |
+| `app.*` | theme, autosave, undo depth, log level, numeric-field behaviour | `main_window.py`, `widgets/numeric/` |
+| `session.*` | last-used directories, recent files | `MainWindow._remembered_dir` |
+
+### Every setting has a consumer
+
+A setting that appears in Preferences and does nothing is worse than a missing one: the
+user changes it, sees no effect, and reasonably concludes the application is broken. The
+declaration and the consumer live in different files and nothing links them, so
+`tests/unit/test_settings_wiring.py` closes the loop from both ends — every declared path
+must be referenced by the code or listed in its `DEFERRED` dict with the phase that will
+wire it, and every `DEFERRED` path must still exist in the schema.
+
+`DEFERRED` is currently empty. Adding a setting without a consumer is a deliberate act
+that costs one line and records why.
+
+---
+
 ## Keymap
 
 Shortcuts are data, not widget code. `xraysim/core/settings/keymap.py` declares every
@@ -183,6 +222,15 @@ bindable action with its shipped default (the 3ds Max-style map of the original 
 Conflicts are **refused**, with a message naming the action that already owns the
 sequence. Additional preset maps (Blender, Maya) can ship later as extra keymap files
 without touching any widget.
+
+There is no `app.keymap` *setting*. One was declared, offering a preset name; it was
+removed because only one map ships, so the control had exactly one choice and no
+behaviour behind it. The Keymap page is reached from the Preferences category tree
+directly.
+
+Mouse gestures are not in the keymap. They are not key sequences, they are not
+remappable, and the table lives in `MOUSE_BINDINGS` in `main_window.py` — see
+[viewport.md](viewport.md).
 
 ---
 
@@ -194,3 +242,7 @@ without touching any widget.
 
 There is no step 3. The Preferences dialog picks it up automatically, and
 `tests/unit/test_settings.py` will fail if the declaration is inconsistent.
+
+A setting whose editor cannot be generated — a table, a curve — declares `widget="name"`
+and registers a factory in `CUSTOM_EDITORS` in `gui/dialogs/preferences.py`.
+`viewport.volume.lut_bands` is the worked example.

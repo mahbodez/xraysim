@@ -157,6 +157,50 @@ platform, and no amount of configuration changes that. If real-time on macOS bec
 important, the `Backend` protocol in `render/backend.py` is where a wgpu or Metal
 implementation would plug in.
 
+## 9a. The viewport preview is not a render
+
+The 3D viewport draws rasterized preview shading — Shaded, Flat, Edged Faces, Matcap,
+Wireframe — plus, for voxel volumes, three orthoslices coloured through a lookup table.
+**None of it goes through the physics.** No attenuation, no spectrum, no detector. The
+radiograph exists in exactly one place, the X-ray Render View dock. See
+[viewport.md](viewport.md).
+
+This is worth stating as a limitation because a coloured, semi-transparent volume slice
+looks enough like a medical image to be screenshotted as one. Two guards exist:
+
+* A persistent corner badge names the preview mode and the colour table and ends in
+  *not a render*, for as long as any volume is drawn as anything but a bounding box.
+* An in-viewport "ActiveShade" mode, which really did show the renderer's output, was
+  **removed**. It tone-mapped through a second, private path that could and did drift out
+  of step with the Render View's, so the same render looked like two different images
+  depending on which panel you read it in. One image, one tone path.
+
+Two further properties of the preview specifically:
+
+* The volume colour table is **not** a transfer function. It has no gradient magnitude, no
+  lighting and no opacity correction for step size. It maps an HU range to a tissue
+  colour, and nothing about it is physically motivated.
+* Because a `VolumeNode` stores density rather than HU, the preview recovers HU by
+  inverting the node's HU curve. Where that curve is **flat** the inverse is ambiguous:
+  the default Schneider map assigns everything below −950 HU the density of air, so no
+  preset can distinguish air from very low-density lung. This affects the preview's
+  colours only; the renderer reads density directly and is unaffected.
+
+## 9b. Scale honours a pivot's position, never its orientation
+
+Move and rotate act on the pivot frame. **Scale holds the pivot's position fixed but
+scales along the object's own axes.**
+
+This is a decision, made because the alternative is unrepresentable rather than merely
+awkward. Scaling along a rotated pivot's axes is the ordering `S · R`, which produces
+shear, and no translation-rotation-scale decomposition can hold a sheared frame. Honouring
+the pivot's orientation would therefore mean either silently discarding the shear — so the
+object ends up somewhere the user did not ask for — or storing a general 3×3 that every
+downstream consumer of `Transform` would have to learn to handle.
+
+Spec §7.2 requires this be decided rather than left ambiguous. See `scale_frame` in
+`xraysim/core/pivot.py`.
+
 ## 10a. The viewport and the renderer are independent
 
 The 3D preview uses OpenGL through `moderngl`. The X-ray renderer uses CUDA (or the CPU)

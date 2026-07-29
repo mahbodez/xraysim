@@ -151,6 +151,56 @@ class HUMap:
         )
         return density.astype(np.float16), material
 
+    def hu_from_density(
+        self,
+        density: NDArray[np.floating],
+        hu_floor: float = -1024.0,
+        hu_ceiling: float = 3000.0,
+    ) -> NDArray[np.float64]:
+        """Invert the HU -> density curve.
+
+        A :class:`~xraysim.core.nodes.VolumeNode` stores density, not HU: the Hounsfield
+        volume is consumed by :meth:`apply` at import and never kept, because a second
+        full-size copy of a chest CT costs hundreds of megabytes. The viewport's colour
+        LUT is written in HU, though -- that is the unit a user thinks in -- so the two
+        have to be reconciled somewhere, and inverting the curve is far cheaper than
+        keeping the HU volume: the caller inverts a few hundred ramp values to build a
+        palette texture, not one value per voxel.
+
+        The inverse is exact wherever the curve is strictly increasing. Where a segment is
+        *flat* -- the default map assigns every HU below -950 the density of air -- the
+        inverse is genuinely ambiguous, and the **highest** HU in the flat run is
+        returned. The practical consequence is that a preview cannot distinguish air from
+        -1000 HU lung; that is a property of what the scene stores, not of the LUT.
+
+        Parameters
+        ----------
+        density
+            Densities [g/cm^3], any shape.
+        hu_floor, hu_ceiling
+            Finite stand-ins for the ``-inf`` / ``+inf`` bounds of the open-ended first
+            and last segments.
+
+        Returns
+        -------
+        HU values with the same shape as ``density``.
+        """
+        knots_hu: list[float] = []
+        knots_rho: list[float] = []
+        for seg in self.segments:
+            lo = hu_floor if not np.isfinite(seg.hu_min) else float(seg.hu_min)
+            hi = hu_ceiling if not np.isfinite(seg.hu_max) else float(seg.hu_max)
+            knots_hu += [lo, hi]
+            knots_rho += [float(seg.density_min), float(seg.density_max)]
+
+        # np.interp needs a non-decreasing x, and here x is *density*: this is the
+        # inverse, so the roles are swapped. The curve is monotone by construction for
+        # every shipped map; a hand-written map that is not would silently produce
+        # nonsense, so monotonicity is imposed rather than assumed.
+        rho = np.maximum.accumulate(np.asarray(knots_rho, dtype=np.float64))
+        hu = np.asarray(knots_hu, dtype=np.float64)
+        return np.interp(np.asarray(density, dtype=np.float64), rho, hu)
+
     def copy(self) -> HUMap:
         """An independent copy. Segments are frozen, so the list is the only shared state."""
         return HUMap(name=self.name, segments=list(self.segments))
