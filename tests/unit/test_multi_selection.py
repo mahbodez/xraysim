@@ -302,7 +302,7 @@ class TestHoverOutlineOutlivesTheNodeItPointsAt:
         viewport.set_hovered(a)
         viewport._id_order = []
 
-        with caplog.at_level(logging.ERROR, logger="xraysim.gui.viewport.gl_viewport"):
+        with caplog.at_level(logging.ERROR, logger="xraysim.gui.viewport.passes"):
             viewport._report_fallback("a test said so")
             viewport._report_fallback("and again")
 

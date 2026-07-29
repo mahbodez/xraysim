@@ -2,6 +2,28 @@
 
 `xraysim/gui/viewport/` — a `moderngl` context inside a `QOpenGLWidget`.
 
+## Where things live
+
+`GLViewport` is one widget composed from one mixin per concern; each mixin module says in
+its docstring that it is only ever mixed in there. Everything below is addressed through
+`gl_viewport.py`, which re-exports the names the rest of the application and the tests
+import (`SHADING_MODES`, `_NodeState`, `_text_image`, …).
+
+| Module | What is in it |
+|---|---|
+| `gl_viewport.py` | the widget: signals, construction, settings/camera glue, `initializeGL` / `paintGL` / `resizeGL`, hover |
+| `passes.py` | every GL pass — background, grid, meshes, IDs, resolve, outlines, volume slices, gizmo and wire helpers — plus the mesh cache and `_report_fallback` |
+| `overlays.py` | the `QPainter` overlays, the no-GL error panel, and `_restore_gl_state` |
+| `navigation.py` | mouse, wheel, keyboard, marquee |
+| `gizmo_drag.py` | gizmo frames, `_NodeState`, and solving a drag against the press-time state |
+| `selection.py` | selection state and the CPU ray picking |
+| `drops.py` | material and file drops |
+| `camera.py`, `framebuffers.py`, `shaders.py`, `volume_preview.py` | as before |
+| `uniforms.py`, `overlay_text.py`, `shading_modes.py` | free helpers, no widget state |
+
+The modules that log do so under their own name: the fallback report now comes from
+`xraysim.gui.viewport.passes`, not from `…gl_viewport`.
+
 **The viewport is not a renderer.** It draws rasterized preview shading so you can place
 anatomy relative to a source and a detector. The radiograph lives in one place, the X-ray
 Render View dock (F9), and it gets there through the physics pipeline described in
@@ -67,7 +89,7 @@ matters, and is preserved, is that this buffer is never resolved.
 
 ### Uniforms: never assign one directly
 
-Use `_set(program, name=value)` and `_write(program, name, data)` in `gl_viewport.py`.
+Use `_set(program, name=value)` and `_write(program, name, data)` in `uniforms.py`.
 
 GLSL strips uniforms that no active code path reads, and moderngl then raises `KeyError`
 for them, so assigning one directly couples every draw call to the *current* body of the
@@ -80,7 +102,8 @@ once.
 
 ## Shading modes
 
-`SHADING_MODES` in `gl_viewport.py` is the single source of truth. The toolbar combo, the
+`SHADING_MODES` in `shading_modes.py` (re-exported from `gl_viewport.py`, which is where
+the rest of the application imports it from) is the single source of truth. The toolbar combo, the
 command-panel combo and the viewport menu are three views onto `viewport.shading.mode`.
 Do not add a parallel attribute — there were three sources of truth for this once, and
 whichever the renderer happened to read won, so a mode chosen in Preferences and a mode

@@ -185,15 +185,15 @@ API.
 
 | Group | Covers | Where it is read |
 |---|---|---|
-| `viewport.aa.*` | MSAA sample count, interactive downgrade | `viewport/gl_viewport.py` |
-| `viewport.shading.*` | shading mode, ambient, light rig, backface culling, two-sided | `viewport/gl_viewport.py`, toolbar and command panel |
-| `viewport.color.*` | sRGB output, object colours | `viewport/gl_viewport.py` |
-| `viewport.background.*` | solid or gradient, ground plane | `viewport/gl_viewport.py` |
+| `viewport.aa.*` | MSAA sample count, interactive downgrade | `viewport/passes.py` |
+| `viewport.shading.*` | shading mode, ambient, light rig, backface culling, two-sided | `viewport/passes.py`, toolbar and command panel |
+| `viewport.color.*` | sRGB output, object colours | `viewport/passes.py` |
+| `viewport.background.*` | solid or gradient, ground plane | `viewport/passes.py` |
 | `viewport.grid.*` | plane, spacing, subdivisions, adaptive fading, colours | `viewport/shaders.py` (analytic grid) |
-| `viewport.helpers.*` | pivots, world axes, ViewCube, safe frame, stats overlay, mode badge | `viewport/gl_viewport.py` |
+| `viewport.helpers.*` | pivots, world axes, ViewCube, safe frame, stats overlay, mode badge | `viewport/passes.py`, `viewport/overlays.py`, badge in `viewport/gl_viewport.py` |
 | `viewport.camera.*` | FOV, clipping, sensitivities, orbit focal point | `viewport/camera.py` via `_apply_camera_config` |
 | `viewport.selection.*` | selection/hover colours, outline style and width, occluded outlines, gizmo size | outline pass, `gizmos/transform_gizmo.py` |
-| `viewport.performance.*` | interactive render scale, X-ray preview scale | `viewport/gl_viewport.py`, `panels/render_view.py` |
+| `viewport.performance.*` | interactive render scale, X-ray preview scale | `viewport/passes.py`, `panels/render_view.py` |
 | `viewport.volume.*` | preview mode, colour LUT, slices, crop box, orientation labels | `viewport/volume_preview.py` |
 | `import.*` | drop placement, unit scale, plausibility bounds, axis convention, materials, repair, HU map | `main_window.py`, `dialogs/import_options.py` |
 | `app.*` | theme, autosave, undo depth, log level, numeric-field behaviour | `main_window.py`, `widgets/numeric/` |

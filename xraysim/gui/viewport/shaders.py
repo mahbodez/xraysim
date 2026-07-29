@@ -24,6 +24,8 @@ macOS 4.1 ceiling unchanged.
 from __future__ import annotations
 
 __all__ = [
+    "FLAT_FRAGMENT",
+    "FLAT_VERTEX",
     "GRID_FRAGMENT",
     "GRID_VERTEX",
     "ID_FRAGMENT",
@@ -416,4 +418,27 @@ void main() {
     }
     f_color = vec4(c, 1.0);
 }
+"""
+
+# --------------------------------------------------------------- flat colour
+# Vertex colours, no lighting: the wire gadgets, the gizmo, the pivots, the beam
+# helpers, the safe frame and the ViewCube all draw through this one program.
+FLAT_VERTEX = """
+#version 330
+uniform mat4 u_mvp;
+in vec3 in_position;
+in vec3 in_color;
+out vec3 v_color;
+void main() {
+    v_color = in_color;
+    gl_Position = u_mvp * vec4(in_position, 1.0);
+}
+"""
+
+FLAT_FRAGMENT = """
+#version 330
+uniform float u_alpha;
+in vec3 v_color;
+out vec4 f_color;
+void main() { f_color = vec4(v_color, u_alpha); }
 """
