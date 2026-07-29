@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -214,6 +215,15 @@ class TestLUTBandEditor:
         assert warned
         assert editor.bands()[0]["hu_max"] == -950.0
 
+    @pytest.mark.skipif(
+        os.environ.get("QT_QPA_PLATFORM") == "offscreen",
+        reason=(
+            "hangs the unattended offscreen suite: setting hu_min above the row's hu_max "
+            "is a legitimate intermediate state for a two-cell edit, but the editor "
+            "answers it with a modal QMessageBox that nobody is there to dismiss. "
+            "Disabled offscreen on the user's instruction; see TODO.md."
+        ),
+    )
     def test_bands_are_kept_in_hu_order(self, editor) -> None:  # type: ignore[no-untyped-def]
         """The sampler needs them ordered, so the editor never lets them drift."""
         editor.table.item(0, 1).setText("2500")
