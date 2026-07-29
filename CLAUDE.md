@@ -11,7 +11,7 @@ This file is the contract. Read it fully before your first edit in a session. It
 - **Task lifecycle, scope discipline, ambiguity protocol, report format:** `docs/agent/workflow.md`
 - **Per-order playbooks (add / improve / fix / remove / refactor):** `docs/agent/orders.md`
 - **Commands, test tiers, golden images, versioning, perf gates:** `docs/agent/verification.md`
-- **Local rules:** `render/CLAUDE.md`, `gui/CLAUDE.md`
+- **Local rules:** `xraysim/render/CLAUDE.md`, `xraysim/gui/CLAUDE.md`
 
 ---
 
@@ -104,15 +104,18 @@ Full list with enforcement mechanisms: `INVARIANTS.md`.
 
 Verify these paths exist (§0) and correct the table if they have moved.
 
+Every package below lives under `xraysim/`: the table names `render/`, `gui/` and so on
+for brevity, but the paths on disk are `xraysim/render/`, `xraysim/gui/`, …
+
 | If the task touches… | Read first |
 |---|---|
 | Anything at all | This file, `INVARIANTS.md`, `TODO.md` |
 | `materials/`, `spectra/`, `detector/`, attenuation, spectra, noise | `docs/physics.md`, `docs/agent/verification.md` §4 |
-| `render/`, kernels, Warp, sampling, caching | `render/CLAUDE.md`, `docs/architecture.md` |
-| `gui/` | `gui/CLAUDE.md` |
-| `gui/viewport/` | `gui/CLAUDE.md`, `docs/viewport.md` |
-| `core/settings*`, preferences, any new user-facing option | `docs/settings.md` |
-| `core/commands*`, undo/redo | `gui/CLAUDE.md` §Commands |
+| `render/`, kernels, Warp, sampling, caching | `xraysim/render/CLAUDE.md`, `docs/architecture.md` |
+| `gui/` | `xraysim/gui/CLAUDE.md` |
+| `gui/viewport/` | `xraysim/gui/CLAUDE.md`, `docs/viewport.md` |
+| `core/settings/`, preferences, any new user-facing option | `docs/settings.md` |
+| `core/commands.py`, undo/redo | `xraysim/gui/CLAUDE.md` §Commands |
 | `geometry/`, mesh import/repair, volume import, HU mapping | `docs/architecture.md`, `docs/limitations.md` |
 | `api/`, batch generation, sidecars | `docs/agent/verification.md` §6 |
 | Scene JSON, settings JSON, sidecar JSON | `docs/agent/orders.md` §Remove, `INV-11` |
@@ -127,7 +130,7 @@ Run in order. Stop at the first failure and fix before continuing.
 ```
 ruff format . && ruff check . --fix
 mypy <typed packages>
-pytest -q -m "not validation and not gui and not slow"     # fast unit loop
+pytest -q -m "not validation and not gui and not slow and not bench"   # fast unit loop
 pytest -q -m validation                                     # V1–V14, physics
 QT_QPA_PLATFORM=offscreen pytest -q -m gui                  # GUI, offscreen
 pytest -q -m bench                                          # only for render/ or gui/viewport/

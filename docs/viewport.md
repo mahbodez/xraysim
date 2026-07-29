@@ -226,17 +226,39 @@ not of the LUT.
 
 ### Textures and budget
 
-The volume goes up as one 3D `R16F` texture, subsampled by an integer stride to fit both
+The volume goes up as one 3D `R16F` texture, downsampled by an integer stride to fit both
 `viewport.volume.preview_resolution_budget_mb` and the driver's `GL_MAX_3D_TEXTURE_SIZE`.
 512³ × R16F is 268 MB, which is why there is a budget at all. Turning off
 `import.volume_preview_downsample` ignores the budget and honours only the driver limit.
 
-Subsampling, not box-averaging: an average needs the shape to divide evenly and costs a
-full pass over the array, and the difference is invisible in a preview showing one plane
-out of five hundred.
+**Box-averaging, not point subsampling**, and the texture carries a mip chain sampled with
+`LINEAR_MIPMAP_LINEAR`. This was originally the other way round — `[::step]` with an
+unmipmapped `LINEAR` filter — on the reasoning that an average "needs the shape to divide
+evenly and costs a full pass over the array, and the difference is invisible in a preview
+showing one plane out of five hundred". Evenness is handled by edge-padding to a multiple
+of the stride, which keeps the texel count at `ceil(n / step)` so the 0..1 coordinate still
+spans the node's bounds; the pass costs a fraction of the import it follows; and the
+difference is not invisible. At the stride a chest CT actually gets (2), point subsampling
+keeps one voxel in eight, and everything finer than two voxels folds back as speckle.
+
+That speckle is what gets reported as "the viewport preview is aliased" or "MSAA turned
+itself off". MSAA is not involved and cannot help: the preview is three textured quads, so
+its visible structure is texture, not geometric coverage. Measured on `CTChest.nii.gz`,
+switching MSAA from 8× to off changes 104 of the preview's 123,097 pixels. Preview aliasing
+has to be fixed where it is introduced — at the stride, and at minification.
 
 The volume texture is keyed by node id and rebuilt only when the data changes. Changing
 the preset or editing a band rebuilds the 1024-texel strip and nothing else.
+
+### Texel centres
+
+`VolumeNode.bounds_local` measures from voxel **faces**, so the quads' 0..1 coordinate
+spans the bounds; `texture()` maps 0..1 to the texture's outer **edges**, whose texel
+centres sit half a texel inside. The slice shader insets the coordinate by half a texel per
+axis before fetching. Without it the preview is stretched by half a voxel on each axis and
+sits slightly off the bounding box that frames it — the kind of quiet geometric error that
+a plausible-looking image will never reveal. The crop-box test deliberately stays in bounds
+space, because the crop is authored as a fraction of the volume's extent, not of its grid.
 
 ### Drawing order
 

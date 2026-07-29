@@ -94,6 +94,19 @@ void main() { f_color = vec4(v_color, u_alpha); }
 
 GIZMO_OVERLAY_ALPHA = 0.30
 
+NEAR_CLIP_DISTANCE_FRACTION = 0.01
+"""Near plane as a fraction of the orbit distance, when the camera is inside the scene.
+
+``(distance - radius)`` goes negative the moment the scene's bounding sphere is bigger
+than the camera is far away -- which is every imported CT, and most imported meshes. The
+floor that used to catch that case was ``far * 1e-4``, so the near plane it produced
+pinned the far/near ratio at exactly 1e4: the ratio :meth:`GLViewport._update_auto_clip`
+exists to keep the depth buffer away from. On ``CTChest.nii.gz`` that was measured at
+81 before the import and 10000 after it. A hundredth of the orbit distance keeps the
+ratio in the hundreds instead, and is still nearer than anything the user can be looking
+at while orbiting from that distance.
+"""
+
 CLICK_SLOP_PX = 4.0
 """How far the cursor may travel and still count as a click rather than a drag.
 
@@ -302,9 +315,7 @@ class GLViewport(QOpenGLWidget):
 
         self._marquee_mode = "replace"
         self._marquee_before: list[str] = []
-        self._rubber_band = QtWidgets.QRubberBand(
-            QtWidgets.QRubberBand.Shape.Rectangle, self
-        )
+        self._rubber_band = QtWidgets.QRubberBand(QtWidgets.QRubberBand.Shape.Rectangle, self)
         self._pick_cycle_ids: tuple[str, ...] = ()
         self._pick_cycle_index = -1
         self._pick_cycle_pos: QtCore.QPointF | None = None
@@ -368,9 +379,7 @@ class GLViewport(QOpenGLWidget):
         # should not silently discard a Matcap or Flat choice made earlier.
         if family is shading_family(self.shading_mode):
             return
-        self.shading_mode = (
-            "wireframe" if family is ShadingMode.WIREFRAME else "shaded"
-        )
+        self.shading_mode = "wireframe" if family is ShadingMode.WIREFRAME else "shaded"
 
     @property
     def edged_faces(self) -> bool:
@@ -531,18 +540,12 @@ class GLViewport(QOpenGLWidget):
             self._ctx = self._create_context()
             self._ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
             self.capabilities = probe_capabilities(self._ctx)
-            self._prog = self._ctx.program(
-                vertex_shader=MESH_VERTEX, fragment_shader=MESH_FRAGMENT
-            )
-            self._flat = self._ctx.program(
-                vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT
-            )
+            self._prog = self._ctx.program(vertex_shader=MESH_VERTEX, fragment_shader=MESH_FRAGMENT)
+            self._flat = self._ctx.program(vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT)
             self._grid_prog = self._ctx.program(
                 vertex_shader=GRID_VERTEX, fragment_shader=GRID_FRAGMENT
             )
-            self._id_prog = self._ctx.program(
-                vertex_shader=ID_VERTEX, fragment_shader=ID_FRAGMENT
-            )
+            self._id_prog = self._ctx.program(vertex_shader=ID_VERTEX, fragment_shader=ID_FRAGMENT)
             self._outline_prog = self._ctx.program(
                 vertex_shader=SCREEN_VERTEX, fragment_shader=OUTLINE_FRAGMENT
             )
@@ -665,8 +668,7 @@ class GLViewport(QOpenGLWidget):
         kind of number that sends someone optimising the wrong pass for a week.
         """
         triangles = sum(
-            int(n.n_triangles) for n in self.scene
-            if isinstance(n, MeshNode) and n.visible
+            int(n.n_triangles) for n in self.scene if isinstance(n, MeshNode) and n.visible
         )
         lines = [
             f"frame        {self._frame_ms:6.2f} ms  (CPU submit)",
@@ -768,6 +770,11 @@ class GLViewport(QOpenGLWidget):
         depth buffer to roughly nothing near the far plane -- objects flicker through each
         other at SID distances. Fitting the planes to what is actually in view keeps the
         ratio in the thousands.
+
+        The near plane is the distance to the front of the scene while the camera is
+        outside it, and :data:`NEAR_CLIP_DISTANCE_FRACTION` of the orbit distance once the
+        camera is inside it -- see that constant for why the old ``far * 1e-4`` floor
+        defeated the purpose of the whole method on any imported volume.
         """
         if not self.config.camera.auto_clip:
             return
@@ -775,7 +782,9 @@ class GLViewport(QOpenGLWidget):
         radius = max(float(np.linalg.norm(np.asarray(hi) - np.asarray(lo))) * 0.5, 1.0)
         distance = max(float(self.camera.distance), 1.0)
         self.camera.far = (distance + radius) * 4.0
-        self.camera.near = max(self.camera.far * 1e-4, (distance - radius) * 0.05, 0.05)
+        self.camera.near = max(
+            (distance - radius) * 0.05, distance * NEAR_CLIP_DISTANCE_FRACTION, 0.05
+        )
 
     def _orbit_focus(self, pos: QtCore.QPointF) -> None:
         """Move the orbit target according to ``viewport.camera.focal_point``.
@@ -793,8 +802,7 @@ class GLViewport(QOpenGLWidget):
             if nodes:
                 bounds = [n.bounds_world() for n in nodes]
                 point = (
-                    np.min([b[0] for b in bounds], axis=0)
-                    + np.max([b[1] for b in bounds], axis=0)
+                    np.min([b[0] for b in bounds], axis=0) + np.max([b[1] for b in bounds], axis=0)
                 ) * 0.5
         elif policy == "cursor":
             node = self.scene.get(self._pick_id(pos) or "")
@@ -831,9 +839,7 @@ class GLViewport(QOpenGLWidget):
         """One quad; the grid itself is analytic in the fragment shader (section 1.3)."""
         quad = np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype=np.float32)
         vbo = self._ctx.buffer(quad.tobytes())
-        self._grid_vao = self._ctx.vertex_array(
-            self._grid_prog, [(vbo, "2f", "in_position")]
-        )
+        self._grid_vao = self._ctx.vertex_array(self._grid_prog, [(vbo, "2f", "in_position")])
 
     def _mesh_buffers(self, node: MeshNode) -> tuple[Any, Any]:
         """Upload (and cache) a mesh's position/normal/barycentric buffers.
@@ -881,9 +887,7 @@ class GLViewport(QOpenGLWidget):
         vao = self._ctx.vertex_array(
             self._prog, [(vbo, "3f 3f 3f", "in_position", "in_normal", "in_bary")]
         )
-        id_vao = self._ctx.vertex_array(
-            self._id_prog, [(vbo, "3f 3x4 3x4", "in_position")]
-        )
+        id_vao = self._ctx.vertex_array(self._id_prog, [(vbo, "3f 3x4 3x4", "in_position")])
         self._mesh_cache[key] = vao
         self._id_cache[key] = id_vao
         return vao, id_vao
@@ -993,7 +997,10 @@ class GLViewport(QOpenGLWidget):
         # overlays that must not be anti-aliased into the ID buffer.
         self._qt_fbo.use()
         self._ctx.viewport = (
-            0, 0, max(int(self.width() * ratio), 1), max(int(self.height() * ratio), 1)
+            0,
+            0,
+            max(int(self.width() * ratio), 1),
+            max(int(self.height() * ratio), 1),
         )
         self._ctx.clear(0.0, 0.0, 0.0, 1.0)
         self._present(config, size)
@@ -1031,9 +1038,8 @@ class GLViewport(QOpenGLWidget):
                 if config.volume.show_bbox or config.helpers.show_volume_bounds:
                     self._draw_volume_box(node, vp)
                 volumes.append(node)
-            elif (
-                (isinstance(node, SourceNode) and config.helpers.show_source)
-                or (isinstance(node, DetectorNode) and config.helpers.show_detector)
+            elif (isinstance(node, SourceNode) and config.helpers.show_source) or (
+                isinstance(node, DetectorNode) and config.helpers.show_detector
             ):
                 self._draw_gadget(node, vp)
 
@@ -1108,13 +1114,9 @@ class GLViewport(QOpenGLWidget):
         key = id(program)
         vao = self._screen_vao.get(key)
         if vao is None:
-            quad = np.array(
-                [-1, -1, 0, 0,  1, -1, 1, 0,  -1, 1, 0, 1,  1, 1, 1, 1], dtype=np.float32
-            )
+            quad = np.array([-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1], dtype=np.float32)
             vbo = self._ctx.buffer(quad.tobytes())
-            vao = self._ctx.vertex_array(
-                program, [(vbo, "2f 2f", "in_position", "in_uv")]
-            )
+            vao = self._ctx.vertex_array(program, [(vbo, "2f 2f", "in_position", "in_uv")])
             self._screen_vao[key] = vao
         return vao
 
@@ -1312,8 +1314,7 @@ class GLViewport(QOpenGLWidget):
         data: list[float] = []
         origin = source.transform.translation
         if config.helpers.show_central_ray:
-            data += [*origin, 0.95, 0.80, 0.30,
-                     *detector.transform.translation, 0.95, 0.80, 0.30]
+            data += [*origin, 0.95, 0.80, 0.30, *detector.transform.translation, 0.95, 0.80, 0.30]
         cone = config.helpers.show_beam_cone or config.helpers.show_detector_frustum
         if cone or config.helpers.show_field_outline:
             lo, hi = detector.bounds_local()
@@ -1385,8 +1386,14 @@ class GLViewport(QOpenGLWidget):
     def _draw_volume_box(self, node: VolumeNode, vp: NDArray[np.float32]) -> None:
         """Volumes are shown as a wireframe bounding box in the preview."""
         lo, hi = node.bounds_local()
-        self._draw_box(lo, hi, node.transform.matrix(), vp, (0.35, 0.6, 0.85),
-                       selected=self.is_selected(node.node_id))
+        self._draw_box(
+            lo,
+            hi,
+            node.transform.matrix(),
+            vp,
+            (0.35, 0.6, 0.85),
+            selected=self.is_selected(node.node_id),
+        )
 
     # ------------------------------------------------------------------ volume preview
     def _draw_volume_slices(
@@ -1431,8 +1438,11 @@ class GLViewport(QOpenGLWidget):
                     continue
 
                 palette = self._volumes.palette(
-                    self._ctx, lut, hu_map_for(node),
-                    texture.density_lo, texture.density_hi,
+                    self._ctx,
+                    lut,
+                    hu_map_for(node),
+                    texture.density_lo,
+                    texture.density_hi,
                 )
                 texture.texture.use(location=0)
                 palette.use(location=1)
@@ -1446,6 +1456,7 @@ class GLViewport(QOpenGLWidget):
                     opacity=float(config.volume.opacity_scale),
                     crop_lo=tuple(float(v) for v in crop_lo),
                     crop_hi=tuple(float(v) for v in crop_hi),
+                    texel=texture.texel_size,
                     srgb=1 if config.color.srgb_output else 0,
                 )
                 for quad in quads:
@@ -1464,9 +1475,7 @@ class GLViewport(QOpenGLWidget):
 
         data = np.hstack([quad.world, quad.uvw]).astype(np.float32).ravel()
         vbo = self._ctx.buffer(data.tobytes())
-        vao = self._ctx.vertex_array(
-            self._slice_prog, [(vbo, "3f 3f", "in_position", "in_uvw")]
-        )
+        vao = self._ctx.vertex_array(self._slice_prog, [(vbo, "3f 3f", "in_position", "in_uvw")])
         vao.render(moderngl.TRIANGLE_STRIP)
         vbo.release()
 
@@ -1484,9 +1493,7 @@ class GLViewport(QOpenGLWidget):
                 data += [*ring[index], *rgb, *ring[(index + 1) % 4], *rgb]
         arr = np.asarray(data, dtype=np.float32).ravel()
         vbo = self._ctx.buffer(arr.tobytes())
-        vao = self._ctx.vertex_array(
-            self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
-        )
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
         _write(self._flat, "mvp", vp.T.tobytes())
         _set(self._flat, alpha=0.85)
         vao.render(moderngl.LINES)
@@ -1503,8 +1510,9 @@ class GLViewport(QOpenGLWidget):
         """Source and detector are drawn as simple wire gadgets."""
         lo, hi = node.bounds_local()
         colour = (0.95, 0.8, 0.3) if isinstance(node, SourceNode) else (0.5, 0.85, 0.9)
-        self._draw_box(lo, hi, node.transform.matrix(), vp, colour,
-                       selected=self.is_selected(node.node_id))
+        self._draw_box(
+            lo, hi, node.transform.matrix(), vp, colour, selected=self.is_selected(node.node_id)
+        )
 
     def _draw_box(
         self,
@@ -1524,8 +1532,18 @@ class GLViewport(QOpenGLWidget):
         )
         world = c @ model[:3, :3].T + model[:3, 3]
         edges = [
-            (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
-            (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
+            (0, 1),
+            (0, 2),
+            (0, 4),
+            (1, 3),
+            (1, 5),
+            (2, 3),
+            (2, 6),
+            (3, 7),
+            (4, 5),
+            (4, 6),
+            (5, 7),
+            (6, 7),
         ]
         rgb = (1.0, 0.62, 0.15) if selected else colour
         data = []
@@ -1533,9 +1551,7 @@ class GLViewport(QOpenGLWidget):
             data += [*world[a], *rgb, *world[b], *rgb]
         arr = np.asarray(data, dtype=np.float32).ravel()
         vbo = self._ctx.buffer(arr.tobytes())
-        vao = self._ctx.vertex_array(
-            self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
-        )
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
         _write(self._flat, "mvp", vp.T.tobytes())
         _set(self._flat, alpha=1.0)
         vao.render(moderngl.LINES)
@@ -1607,9 +1623,7 @@ class GLViewport(QOpenGLWidget):
             if data.size == 0:
                 continue
             vbo = self._ctx.buffer(np.ascontiguousarray(data).tobytes())
-            vao = self._ctx.vertex_array(
-                self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
-            )
+            vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
             _set(self._flat, alpha=alpha)
             vao.render(mode)
             vbo.release()
@@ -1714,9 +1728,7 @@ class GLViewport(QOpenGLWidget):
             half_x, half_y = 0.94, 0.94 * aspect / panel_aspect
         else:
             half_x, half_y = 0.94 * panel_aspect / aspect, 0.94
-        corners = [
-            (-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y)
-        ]
+        corners = [(-half_x, -half_y), (half_x, -half_y), (half_x, half_y), (-half_x, half_y)]
         rgb = (0.85, 0.75, 0.35)
         data: list[float] = []
         for index, (x, y) in enumerate(corners):
@@ -1752,9 +1764,7 @@ class GLViewport(QOpenGLWidget):
             data += [cx, cy, 0.0, *rgb, end_x, end_y, 0.0, *rgb]
         arr = np.asarray(data, dtype=np.float32).ravel()
         vbo = self._ctx.buffer(arr.tobytes())
-        vao = self._ctx.vertex_array(
-            self._flat, [(vbo, "3f 3f", "in_position", "in_color")]
-        )
+        vao = self._ctx.vertex_array(self._flat, [(vbo, "3f 3f", "in_position", "in_color")])
         self._ctx.disable(moderngl.DEPTH_TEST)
         _write(self._flat, "mvp", np.eye(4, dtype=np.float32).tobytes())
         _set(self._flat, alpha=1.0)
@@ -1779,9 +1789,7 @@ class GLViewport(QOpenGLWidget):
         # The ID framebuffer's origin is bottom-left; the widget's is top-left.
         y = size[1] - 1 - int(request.y() * ratio * scale)
         index = self.targets.read_id(x, y)
-        node_id = (
-            self._id_order[index] if 0 <= index < len(self._id_order) else None
-        )
+        node_id = self._id_order[index] if 0 <= index < len(self._id_order) else None
         if node_id == self.hovered_id:
             self._hover_pending = None
             return
@@ -1827,9 +1835,7 @@ class GLViewport(QOpenGLWidget):
         return (pos.x(), pos.y())
 
     @staticmethod
-    def _navigation_action(
-        button: QtCore.Qt.MouseButton, alt: bool, ctrl: bool
-    ) -> str | None:
+    def _navigation_action(button: QtCore.Qt.MouseButton, alt: bool, ctrl: bool) -> str | None:
         """Map a press to a navigation action, or ``None`` for a scene interaction.
 
         Resolved once on press and remembered for the whole drag: deriving it afresh on
@@ -1896,8 +1902,11 @@ class GLViewport(QOpenGLWidget):
                     self.statusMessage.emit(
                         f"{self.gizmo_mode.capitalize()} {handle.label}"
                         + (f" [{count} objects]" if count > 1 else "")
-                        + (f" [{self.pivot_mode.label}]" if self.pivot_mode
-                           is not PivotMode.NORMAL else "")
+                        + (
+                            f" [{self.pivot_mode.label}]"
+                            if self.pivot_mode is not PivotMode.NORMAL
+                            else ""
+                        )
                     )
                     self.update()
                     return
@@ -1976,16 +1985,8 @@ class GLViewport(QOpenGLWidget):
             self._navigation = None
             self._navigation_click = None
             self._navigation_origin = None
-            travelled = (
-                (event.position() - origin).manhattanLength()
-                if origin is not None
-                else 0.0
-            )
-            if (
-                pending is not None
-                and travelled <= CLICK_SLOP_PX
-                and not self.lock_selection
-            ):
+            travelled = (event.position() - origin).manhattanLength() if origin is not None else 0.0
+            if pending is not None and travelled <= CLICK_SLOP_PX and not self.lock_selection:
                 self._select(self._pick_id(event.position()), pending)
             return
         if self.gizmo.dragging:
@@ -2085,9 +2086,7 @@ class GLViewport(QOpenGLWidget):
         for node_id in self._drag_start_states:
             moved = self.scene.get(node_id)
             if moved is not None:
-                final.append(
-                    (node_id, moved.transform.copy(), moved.pivot_offset.copy())
-                )
+                final.append((node_id, moved.transform.copy(), moved.pivot_offset.copy()))
         self._restore_drag_start()
 
         pivot_drag = self.gizmo.mode.value != "scale" and self.pivot_mode in (
@@ -2106,9 +2105,7 @@ class GLViewport(QOpenGLWidget):
                 offset.matrix(), start.pivot_offset.matrix(), atol=1e-12
             )
             if self.pivot_mode is PivotMode.AFFECT_PIVOT and self.gizmo.mode.value != "scale":
-                self.pivotDragFinished.emit(
-                    node_id, self._pivot_from(node_id, transform, offset)
-                )
+                self.pivotDragFinished.emit(node_id, self._pivot_from(node_id, transform, offset))
             elif pivot_drag or offset_changed:
                 self.objectDragFinished.emit(node_id, transform, offset)
             else:
@@ -2237,9 +2234,7 @@ class GLViewport(QOpenGLWidget):
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Cursor-centred zoom."""
-        steps = (event.angleDelta().y() / 120.0) * float(
-            self.config.camera.zoom_sensitivity
-        )
+        steps = (event.angleDelta().y() / 120.0) * float(self.config.camera.zoom_sensitivity)
         aspect = self.width() / max(self.height(), 1)
         self.camera.zoom_at_cursor(steps, self._ndc(event.position()), aspect)
         self.cameraChanged.emit()
@@ -2322,18 +2317,12 @@ class GLViewport(QOpenGLWidget):
             return
         elif key == QtCore.Qt.Key.Key_A:
             self.angle_snap_enabled = not self.angle_snap_enabled
-            self.statusMessage.emit(
-                f"Angle snap {'on' if self.angle_snap_enabled else 'off'}"
-            )
+            self.statusMessage.emit(f"Angle snap {'on' if self.angle_snap_enabled else 'off'}")
         elif key == QtCore.Qt.Key.Key_Space:
             self.lock_selection = not self.lock_selection
-            self.statusMessage.emit(
-                f"Selection {'locked' if self.lock_selection else 'unlocked'}"
-            )
+            self.statusMessage.emit(f"Selection {'locked' if self.lock_selection else 'unlocked'}")
         elif key == QtCore.Qt.Key.Key_F3:
-            self.shading_mode = (
-                "shaded" if self.shading_mode == "wireframe" else "wireframe"
-            )
+            self.shading_mode = "shaded" if self.shading_mode == "wireframe" else "wireframe"
         elif key == QtCore.Qt.Key.Key_F4:
             self.edged_faces = not self.edged_faces
         elif key == QtCore.Qt.Key.Key_T:
@@ -2418,9 +2407,7 @@ class GLViewport(QOpenGLWidget):
 
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
         """Accept material drags from the Material Editor, and file drops (section 6)."""
-        if event.mimeData().hasFormat(MATERIAL_MIME_TYPE) or self._dropped_files(
-            event.mimeData()
-        ):
+        if event.mimeData().hasFormat(MATERIAL_MIME_TYPE) or self._dropped_files(event.mimeData()):
             event.setDropAction(QtCore.Qt.DropAction.CopyAction)
             event.accept()
         else:
@@ -2644,11 +2631,7 @@ class GLViewport(QOpenGLWidget):
             self._pick_cycle_pos is not None
             and (pos - self._pick_cycle_pos).manhattanLength() <= 3.0
         )
-        if (
-            same_pos
-            and hits == self._pick_cycle_ids
-            and self.shading is self._pick_cycle_shading
-        ):
+        if same_pos and hits == self._pick_cycle_ids and self.shading is self._pick_cycle_shading:
             self._pick_cycle_index = (self._pick_cycle_index + 1) % len(hits)
         else:
             self._pick_cycle_ids = hits
@@ -2661,4 +2644,3 @@ class GLViewport(QOpenGLWidget):
         """The nearest node under the cursor, or ``None``."""
         hits = self._pick_ids(pos)
         return hits[0] if hits else None
-

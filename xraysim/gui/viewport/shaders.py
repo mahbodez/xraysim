@@ -260,6 +260,7 @@ uniform float u_density_hi;
 uniform float u_opacity;
 uniform vec3 u_crop_lo;
 uniform vec3 u_crop_hi;
+uniform vec3 u_texel;         // 1 / texel count per axis
 uniform int u_srgb;
 in vec3 v_uvw;
 out vec4 f_color;
@@ -269,9 +270,17 @@ out vec4 f_color;
 // Doing it the other way round -- inverting the HU curve per voxel -- would be a hundred
 // million interpolations per upload for a preview nobody measures anything from.
 void main() {
+    // The crop test stays in bounds space: the crop box is authored as a fraction of the
+    // volume's extent, not of its texel grid.
     if (any(lessThan(v_uvw, u_crop_lo)) || any(greaterThan(v_uvw, u_crop_hi))) discard;
 
-    float density = texture(u_volume, v_uvw).r;
+    // v_uvw is 0..1 across the volume *bounds*, which VolumeNode measures from voxel
+    // faces; texture() maps 0..1 to the texture's outer edges, so its texel centres sit
+    // half a texel in from each end. Sampling the bounds coordinate directly therefore
+    // stretches the preview by half a voxel per axis and puts the anatomy slightly off
+    // the bounding box that frames it -- a silent geometric error in a medical preview.
+    vec3 uvw = mix(0.5 * u_texel, 1.0 - 0.5 * u_texel, v_uvw);
+    float density = texture(u_volume, uvw).r;
     float t = clamp(
         (density - u_density_lo) / max(u_density_hi - u_density_lo, 1e-6), 0.0, 1.0
     );

@@ -18,6 +18,14 @@ The volume itself goes up as one 3D ``R16F`` texture, downsampled to fit both
 ``GL_MAX_3D_TEXTURE_SIZE``. Three textured quads sample it. There is no ray march: see
 :class:`~xraysim.core.settings.schema.VolumePreviewSettings` for why.
 
+**Both ends of that path are filtered, and both have to be.** The preview is textured
+quads, so essentially all of its visible structure comes from the texture rather than from
+geometry -- which means MSAA cannot anti-alias any of it. Raising the sample count from 8x
+to off changes about a hundred of the preview's hundred-odd-thousand pixels. Aliasing has
+to be dealt with where it is introduced: by box-averaging when the stride is applied
+(:func:`_box_average`) and by mipmapped minification when the slice is drawn
+(:func:`_filter_pair`).
+
 Nothing here is a render. The corner badge in the viewport says so whenever
 ``viewport.volume.mode`` is not ``bbox``.
 """
@@ -58,6 +66,25 @@ band boundary a user would author, and cheap enough to rebuild on every LUT edit
 
 _LINEAR = 0x2601
 _NEAREST = 0x2600
+_LINEAR_MIPMAP_LINEAR = 0x2703
+_NEAREST_MIPMAP_NEAREST = 0x2700
+
+
+def _filter_pair(interpolation: str) -> tuple[int, int]:
+    """``(minification, magnification)`` filters for the volume texture.
+
+    Minification is mipmapped in **both** modes. A slice is almost always minified along
+    at least one axis -- a 512-voxel axis drawn across a few hundred pixels, on top of
+    whatever stride the budget already applied -- and an unmipmapped minifying fetch
+    point-samples one texel out of many, which is the speckle that reads as "the preview
+    is aliased". Magnification keeps the mode the user asked for, which is where
+    ``nearest`` earns its place: it is chosen to see voxel boundaries, and voxel
+    boundaries only exist when magnifying.
+    """
+    if interpolation == "linear":
+        return (_LINEAR_MIPMAP_LINEAR, _LINEAR)
+    return (_NEAREST_MIPMAP_NEAREST, _NEAREST)
+
 
 _AXIS_LETTERS = (("R", "L"), ("A", "P"), ("I", "S"))
 """Negative/positive anatomical letter for each LPS world axis: x=L, y=P, z=S."""
@@ -77,7 +104,8 @@ def hu_map_for(node: VolumeNode) -> Any:
         logger.warning(
             "volume %r was imported with HU map %r, which this build does not ship; "
             "colouring the preview through the default map instead",
-            node.name, node.hu_map_name,
+            node.name,
+            node.hu_map_name,
         )
         return default_hu_map()
     return found
@@ -191,8 +219,10 @@ def orientation_labels(node: VolumeNode) -> list[tuple[NDArray[np.float64], str]
             point = center.copy()
             point[axis] = hi[axis] if at_high else lo[axis]
             world = model[:3, :3] @ point + model[:3, 3]
-            letter = (positive if forward else negative) if at_high else (
-                negative if forward else positive
+            letter = (
+                (positive if forward else negative)
+                if at_high
+                else (negative if forward else positive)
             )
             out.append((world, letter))
     return out
@@ -205,11 +235,15 @@ def _preview_step(
     max_3d: int,
     downsample: bool = True,
 ) -> int:
-    """Integer subsampling stride that fits the budget and the driver's texture limit.
+    """Integer stride that fits the budget and the driver's texture limit.
 
-    Subsampling rather than box-averaging: an average would need the shape to divide
-    evenly and would cost a full pass over the array, and the difference is invisible in a
-    preview that is already showing one plane out of five hundred.
+    The stride is applied by :func:`_box_average`, not by ``[::step]``. It used to be the
+    latter, on the reasoning that an average "needs the shape to divide evenly and costs a
+    full pass over the array, and the difference is invisible in a preview that is already
+    showing one plane out of five hundred". The first objection is handled by padding, the
+    second is a fraction of a second next to the import it follows, and the third is
+    simply not true: an unfiltered decimation of a CT speckles, and the speckle is what
+    gets reported as the preview being aliased.
 
     With ``downsample`` off (``import.volume_preview_downsample``) the budget is ignored
     and only the driver's hard limit is honoured -- a texture larger than
@@ -221,9 +255,7 @@ def _preview_step(
     )  # R16F is two bytes
     step = 1
     while step < 64:
-        sampled = (
-            -(-nx // step), -(-ny // step), -(-nz // step)
-        )
+        sampled = (-(-nx // step), -(-ny // step), -(-nz // step))
         fits_budget = sampled[0] * sampled[1] * sampled[2] <= limit_voxels
         fits_driver = max_3d <= 0 or max(sampled) <= max_3d
         if fits_budget and fits_driver:
@@ -232,17 +264,58 @@ def _preview_step(
     return step
 
 
+def _box_average(density: NDArray[Any], step: int) -> NDArray[np.float16]:
+    """Average each ``step**3`` block of voxels down to one texel.
+
+    This is the anti-aliasing that ``density[::step, ::step, ::step]`` skips. At the
+    stride a chest CT actually gets (2, for the default budget) point subsampling keeps
+    one voxel in eight and discards the rest unfiltered, which folds every structure
+    finer than two voxels back into the preview as speckle. No filtering later in the
+    pipeline can undo that, because by then it is the data.
+
+    The array is edge-padded, never trimmed, so the block count stays
+    ``ceil(n / step)`` on each axis -- the count :func:`_preview_step` budgets for, and
+    the count the 0..1 texture coordinate assumes. Trimming would shrink the texture
+    relative to the node's bounds and slide the anatomy off the box that frames it.
+
+    Accumulation is in float32: ``float16`` has a 10-bit mantissa, and summing eight
+    lung-density values in it loses exactly the low end that the LUT's air and lung bands
+    are drawn from.
+    """
+    if step <= 1:
+        return np.ascontiguousarray(density.astype(np.float16))
+    padding = [(0, -n % step) for n in density.shape]
+    padded = (
+        np.pad(density, padding, mode="edge")
+        if any(after for _before, after in padding)
+        else np.ascontiguousarray(density)
+    )
+    nz, ny, nx = (n // step for n in padded.shape)
+    blocks = padded.reshape(nz, step, ny, step, nx, step)
+    averaged = blocks.mean(axis=(1, 3, 5), dtype=np.float32)
+    return np.ascontiguousarray(averaged.astype(np.float16))
+
+
 @dataclass
 class VolumeTexture:
     """One volume's 3D density texture, plus what the shader needs to index it."""
 
     texture: Any = None
     shape_zyx: tuple[int, int, int] = (0, 0, 0)
+    sampled_zyx: tuple[int, int, int] = (0, 0, 0)
+    """Texel counts after the stride -- what the half-texel inset is computed from."""
+
     step: int = 1
     density_lo: float = 0.0
     density_hi: float = 1.0
     interpolation: str = "linear"
     hu_map_name: str = ""
+
+    @property
+    def texel_size(self) -> tuple[float, float, float]:
+        """``1 / texel count`` along x, y, z, for the shader's texel-centre inset."""
+        nz, ny, nx = self.sampled_zyx
+        return (1.0 / max(nx, 1), 1.0 / max(ny, 1), 1.0 / max(nz, 1))
 
     def release(self) -> None:
         """Free the GL texture. Safe during context teardown."""
@@ -255,8 +328,7 @@ class VolumeTexture:
         """Switch between nearest and linear without re-uploading."""
         if self.texture is None or interpolation == self.interpolation:
             return
-        mode = _LINEAR if interpolation == "linear" else _NEAREST
-        self.texture.filter = (mode, mode)
+        self.texture.filter = _filter_pair(interpolation)
         self.interpolation = interpolation
 
 
@@ -274,9 +346,7 @@ def _build_volume_texture(
         return None
 
     step = _preview_step(node.shape_zyx, budget_mb, max_3d, downsample)
-    sampled = np.ascontiguousarray(
-        density[::step, ::step, ::step].astype(np.float16)
-    )
+    sampled = _box_average(density, step)
     nz, ny, nx = sampled.shape
     if min(nx, ny, nz) < 1:
         return None
@@ -287,12 +357,29 @@ def _build_volume_texture(
         logger.warning(
             "could not upload volume %r as a %dx%dx%d 3D texture: %s -- "
             "falling back to its bounding box",
-            node.name, nx, ny, nz, exc,
+            node.name,
+            nx,
+            ny,
+            nz,
+            exc,
         )
         return None
 
-    mode = _LINEAR if interpolation == "linear" else _NEAREST
-    texture.filter = (mode, mode)
+    # Mipmaps before the filter: a mipmapped minification filter on a texture with no mip
+    # chain is an incomplete texture, and an incomplete texture samples as black.
+    try:
+        texture.build_mipmaps()
+        texture.filter = _filter_pair(interpolation)
+    except Exception as exc:  # pragma: no cover - driver dependent
+        # Losing mipmaps costs sharpness under minification, not the preview. Falling
+        # back to a plain linear filter is strictly better than dropping the volume.
+        logger.warning(
+            "could not build mipmaps for volume %r: %s -- the preview will alias when minified",
+            node.name,
+            exc,
+        )
+        mode = _LINEAR if interpolation == "linear" else _NEAREST
+        texture.filter = (mode, mode)
     texture.repeat_x = texture.repeat_y = texture.repeat_z = False
 
     finite = sampled[np.isfinite(sampled)]
@@ -301,12 +388,20 @@ def _build_volume_texture(
     if hi <= lo:
         hi = lo + 1e-3
     logger.info(
-        "volume preview %r: %dx%dx%d (stride %d of %s), density %.4f..%.4f g/cm^3",
-        node.name, nx, ny, nz, step, node.shape_zyx, lo, hi,
+        "volume preview %r: %dx%dx%d (stride %d of %s, box-averaged), density %.4f..%.4f g/cm^3",
+        node.name,
+        nx,
+        ny,
+        nz,
+        step,
+        node.shape_zyx,
+        lo,
+        hi,
     )
     return VolumeTexture(
         texture=texture,
         shape_zyx=node.shape_zyx,
+        sampled_zyx=(nz, ny, nx),
         step=step,
         density_lo=lo,
         density_hi=hi,
@@ -367,9 +462,7 @@ class VolumePreviewCache:
         if cached is not None:
             cached.release()
             self.volumes.pop(key, None)
-        built = _build_volume_texture(
-            ctx, node, budget_mb, max_3d, interpolation, downsample
-        )
+        built = _build_volume_texture(ctx, node, budget_mb, max_3d, interpolation, downsample)
         if built is not None:
             self.volumes[key] = built
         return built

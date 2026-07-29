@@ -33,11 +33,16 @@ pytest -q -m validation
 # 5. GUI, offscreen  (required for anything under gui/)
 QT_QPA_PLATFORM=offscreen pytest -q -m gui
 
-# 6. benchmarks  (required for render/ or gui/viewport/)
+# 6. benchmarks  (required for render/ or gui/viewport/) -- NO TESTS CARRY THIS MARKER
+# `pytest -m bench` currently collects nothing and exits 5. The performance gate is
+# still required for render/ and gui/viewport/ work; until benchmarks exist, measure
+# the affected path directly and quote the numbers in the report.
 pytest -q -m bench
 
-# 7. headless purity  (INV-02)
-pytest -q tests/test_headless_purity.py
+# 7. headless purity  (INV-02) -- NOT IMPLEMENTED, see TODO.md
+# tests/test_headless_purity.py does not exist. INV-02 still holds and is still your
+# responsibility; there is simply no automated check for it yet. Verify by hand:
+#   python -c "import xraysim, sys; assert 'PySide6' not in sys.modules"
 ```
 
 Run them in order and stop at the first failure. Quote real output in the report — not "all tests
