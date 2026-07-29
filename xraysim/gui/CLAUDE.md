@@ -47,17 +47,21 @@ Inherits everything in the root `CLAUDE.md`. These are additional and specific.
     sRGB path used for shaded geometry.
 16. Reuse the existing progressive-refinement and dirty-flag mechanisms. Do not add a parallel
     accumulation buffer, redraw timer, or invalidation system.
+17. **A `QPainter` on the viewport clobbers GL state and does not restore it** — multisampling
+    and the blend factor stay broken for every later frame, and moderngl will not notice because
+    it thinks it already enabled them. `GLViewport._restore_gl_state` re-asserts them each frame;
+    if you add another overlay, do not assume the context survived it (`docs/viewport.md`).
 
 ## Tests
 
-17. Everything here is testable offscreen: `QT_QPA_PLATFORM=offscreen pytest -m gui`. New
+18. Everything here is testable offscreen: `QT_QPA_PLATFORM=offscreen pytest -m gui`. New
     interactions get a synthetic-event test. New viewport output gets a golden-image test with a
     tolerance, and that tolerance is not to be loosened later (`INV-16`).
-18. GUI code without tests rots fastest in this repo. A GUI change with no test needs a stated reason
+19. GUI code without tests rots fastest in this repo. A GUI change with no test needs a stated reason
     in the report.
 
 ## Asking
 
-19. Layout, wording, iconography, colour, default values, keybindings and placement are **all**
+20. Layout, wording, iconography, colour, default values, keybindings and placement are **all**
     user-visible decisions. Propose two or three options with a recommendation and wait
     (`CLAUDE.md` R2). Do not ship your first guess and ask afterwards.

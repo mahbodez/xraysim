@@ -279,6 +279,27 @@ Text overlays generally use `QPainter`, not GL. A glyph atlas, its cache and its
 handling would be several hundred lines to reproduce something Qt already does correctly
 at every scale factor, and these overlays are diagnostic rather than part of an image.
 
+**A `QPainter` on the viewport costs GL state, and the cost is not paid back.** Qt draws it
+with its own OpenGL paint engine, which returns the context with `GL_MULTISAMPLE`,
+`GL_BLEND` and `GL_DEPTH_TEST` disabled and the blend source factor switched from
+`GL_SRC_ALPHA` to `GL_ONE`, because Qt composites premultiplied alpha. Blending and depth
+testing happen to be re-enabled later in the frame by the ID and background passes;
+multisampling and the blend factor are not, and moderngl still believes it enabled all of
+them, so `ctx.enable` will not reissue the call.
+
+The result was a viewport that lost its anti-aliasing entirely from the frame *after* any
+overlay was drawn — with `effective_samples` still reporting `4x`, because the framebuffer
+really was still multisampled and the resolve was faithfully averaging four identical
+samples — and drew every alpha-blended line at full intensity, which read as the grid
+becoming coarse. Because the damage is to context state, turning the overlay off did not
+undo it. The volume preview triggered it without anyone touching the statistics overlay:
+`show_orientation_labels` fills `_volume_label_points`, and that alone is enough to
+construct the painter.
+
+`GLViewport._restore_gl_state` therefore re-asserts all four at the top of every frame,
+through raw GL rather than through moderngl. Anything else that paints over the viewport
+must not assume the context survives it.
+
 ---
 
 ## Drops

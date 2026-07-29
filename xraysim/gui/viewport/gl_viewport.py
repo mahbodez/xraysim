@@ -94,6 +94,22 @@ void main() { f_color = vec4(v_color, u_alpha); }
 
 GIZMO_OVERLAY_ALPHA = 0.30
 
+QT_CLOBBERED_GL_FLAGS = (0x809D, 0x0BE2, 0x0B71)
+"""``GL_MULTISAMPLE``, ``GL_BLEND``, ``GL_DEPTH_TEST`` -- raw GL enums.
+
+Raw enums rather than the ``moderngl`` constants because these have to be re-enabled
+behind moderngl's back: it believes it already enabled them, so ``ctx.enable`` would skip
+the call that matters. See :meth:`GLViewport._restore_gl_state`.
+"""
+
+GL_SRC_ALPHA = 0x0302
+GL_ONE_MINUS_SRC_ALPHA = 0x0303
+"""The straight-alpha blend factors every shader here is written against.
+
+Qt's paint engine swaps the source factor to ``GL_ONE`` because it composites
+*premultiplied* alpha, and leaves it that way. See :meth:`GLViewport._restore_gl_state`.
+"""
+
 NEAR_CLIP_DISTANCE_FRACTION = 0.01
 """Near plane as a fraction of the orbit distance, when the camera is inside the scene.
 
@@ -921,11 +937,48 @@ class GLViewport(QOpenGLWidget):
             self._ctx.viewport = (0, 0, max(int(w * ratio), 1), max(int(h * ratio), 1))
         self.refresh_badge()
 
+    def _restore_gl_state(self) -> None:
+        """Put back the GL state Qt's own paint engine takes away.
+
+        ``QPainter`` on a ``QOpenGLWidget`` -- which is how the pivot labels, the volume
+        orientation letters and the statistics overlay are drawn -- runs Qt's OpenGL paint
+        engine. It configures the context for 2D work and leaves it that way. Measured
+        here, it returns with ``GL_MULTISAMPLE``, ``GL_BLEND`` and ``GL_DEPTH_TEST`` all
+        disabled, and the blend source factor switched from ``GL_SRC_ALPHA`` to
+        ``GL_ONE`` -- Qt composites premultiplied alpha.
+
+        Two of the three flags repair themselves by accident, because the ID pass toggles
+        blending and the background pass toggles depth testing. The other two do not, and
+        together they are the whole bug:
+
+        * nothing re-enables multisampling, so every later frame rasterises one sample per
+          pixel into a framebuffer that is still multisampled. The resolve averages four
+          identical samples, the reported sample count stays at 4x, and the viewport
+          silently loses its anti-aliasing;
+        * nothing restores the blend factor, so everything drawn with straight alpha --
+          the analytic grid, whose lines *are* alpha coverage, and the wire gadgets --
+          composites at full intensity instead of being scaled by its alpha. Lines come
+          out bright and coarse. Opaque geometry is unaffected, which is why the symptom
+          looks like "the grid broke" rather than "blending broke".
+
+        Turning the overlay back off does not undo any of it: the damage is to context
+        state, not to anything the overlay owns. Hence re-asserting at the top of every
+        frame rather than saving and restoring around the painter.
+        """
+        context = QtGui.QOpenGLContext.currentContext()
+        if context is None:  # pragma: no cover - no current context during teardown
+            return
+        functions = context.functions()
+        for flag in QT_CLOBBERED_GL_FLAGS:
+            functions.glEnable(flag)
+        functions.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
     def paintGL(self) -> None:
         """Draw one frame, or the reason there is no frame."""
         if self._ctx is None:
             self._paint_gl_error()
             return
+        self._restore_gl_state()
 
         # A QOpenGLWidget does NOT render into the default framebuffer: Qt gives each
         # widget its own FBO and composites them. moderngl defaults to framebuffer 0, so

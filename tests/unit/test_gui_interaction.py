@@ -209,9 +209,7 @@ class TestVolumePreviewBadge:
         settings().set("viewport.volume.lut_preset", "CT-Soft-Tissue")
         assert window.viewport._volume_lut() is LUT_PRESETS["CT-Soft-Tissue"]
 
-    def test_custom_bands_reach_the_viewport_without_a_reload(
-        self, window: MainWindow
-    ) -> None:
+    def test_custom_bands_reach_the_viewport_without_a_reload(self, window: MainWindow) -> None:
         """Switching the mapping must recolour, not re-import."""
         from xraysim.core.settings import Layer, settings
         from xraysim.core.volume_lut import CUSTOM_LUT_NAME
@@ -220,10 +218,20 @@ class TestVolumePreviewBadge:
         settings().set(
             "viewport.volume.lut_bands",
             [
-                {"name": "Air", "hu_min": -1024.0, "hu_max": -900.0,
-                 "color": "#000000", "opacity": 0.0},
-                {"name": "Everything", "hu_min": -900.0, "hu_max": 3000.0,
-                 "color": "#00ff88", "opacity": 0.5},
+                {
+                    "name": "Air",
+                    "hu_min": -1024.0,
+                    "hu_max": -900.0,
+                    "color": "#000000",
+                    "opacity": 0.0,
+                },
+                {
+                    "name": "Everything",
+                    "hu_min": -900.0,
+                    "hu_max": 3000.0,
+                    "color": "#00ff88",
+                    "opacity": 0.5,
+                },
             ],
             layer=Layer.SCENE,
         )
@@ -241,9 +249,7 @@ class TestVolumePreviewRendering:
     """
 
     @pytest.fixture
-    def volume_window(
-        self, window: MainWindow, qapp: QtWidgets.QApplication
-    ) -> MainWindow:
+    def volume_window(self, window: MainWindow, qapp: QtWidgets.QApplication) -> MainWindow:
         from xraysim.core.settings import settings
 
         if window.viewport._ctx is None:
@@ -267,27 +273,21 @@ class TestVolumePreviewRendering:
     def test_the_slice_shader_compiles(self, volume_window: MainWindow) -> None:
         assert volume_window.viewport._slice_prog is not None
 
-    def test_the_volume_is_uploaded_as_a_3d_texture(
-        self, volume_window: MainWindow
-    ) -> None:
+    def test_the_volume_is_uploaded_as_a_3d_texture(self, volume_window: MainWindow) -> None:
         cache = volume_window.viewport._volumes
         assert cache.volumes, "no volume texture was built"
         texture = next(iter(cache.volumes.values()))
         assert texture.shape_zyx == (16, 16, 16)
         assert texture.density_hi > texture.density_lo
 
-    def test_a_palette_is_built_for_the_active_lut(
-        self, volume_window: MainWindow
-    ) -> None:
+    def test_a_palette_is_built_for_the_active_lut(self, volume_window: MainWindow) -> None:
         from xraysim.gui.viewport.volume_preview import LUT_TEXELS
 
         palette = volume_window.viewport._volumes.lut_texture
         assert palette is not None
         assert palette.size == (LUT_TEXELS, 1)
 
-    def test_the_offscreen_path_survived_the_volume_pass(
-        self, volume_window: MainWindow
-    ) -> None:
+    def test_the_offscreen_path_survived_the_volume_pass(self, volume_window: MainWindow) -> None:
         """``paintGL`` catches everything and degrades; that must not have happened."""
         assert not volume_window.viewport._offscreen_disabled
 
@@ -415,17 +415,13 @@ class TestHotkeys:
         original = window.scene[window.viewport.selected_id]
         count = len(window.scene.nodes)
 
-        send_key(
-            window.viewport, QtCore.Qt.Key.Key_D, QtCore.Qt.KeyboardModifier.ControlModifier
-        )
+        send_key(window.viewport, QtCore.Qt.Key.Key_D, QtCore.Qt.KeyboardModifier.ControlModifier)
         assert len(window.scene.nodes) == count + 1
         clone = window.scene[window.viewport.selected_id]
         assert clone.node_id != original.node_id
         assert clone.name != original.name
 
-    def test_delete_is_undoable(
-        self, window: MainWindow, qapp: QtWidgets.QApplication
-    ) -> None:
+    def test_delete_is_undoable(self, window: MainWindow, qapp: QtWidgets.QApplication) -> None:
         window.create_primitive("torus")
         qapp.processEvents()
         count = len(window.scene.nodes)
@@ -596,17 +592,17 @@ class TestTransformRollout:
                 x = box.width() - 5
                 before = box.value()
                 for kind, y, buttons in (
-                    (QtCore.QEvent.Type.MouseButtonPress, 10,
-                     QtCore.Qt.MouseButton.LeftButton),
+                    (QtCore.QEvent.Type.MouseButtonPress, 10, QtCore.Qt.MouseButton.LeftButton),
                     (QtCore.QEvent.Type.MouseMove, -40, QtCore.Qt.MouseButton.LeftButton),
-                    (QtCore.QEvent.Type.MouseButtonRelease, -40,
-                     QtCore.Qt.MouseButton.NoButton),
+                    (QtCore.QEvent.Type.MouseButtonRelease, -40, QtCore.Qt.MouseButton.NoButton),
                 ):
                     point = QtCore.QPointF(x, y)
                     QtWidgets.QApplication.sendEvent(
                         box,
                         QtGui.QMouseEvent(
-                            kind, point, box.mapToGlobal(point),
+                            kind,
+                            point,
+                            box.mapToGlobal(point),
                             QtCore.Qt.MouseButton.LeftButton
                             if kind is not QtCore.QEvent.Type.MouseMove
                             else QtCore.Qt.MouseButton.NoButton,
@@ -630,15 +626,11 @@ class TestTransformRollout:
         # its stale geometry, so the Modify tab has to be on screen to be measured at all.
         panel.setCurrentIndex(1)
         qapp.processEvents()
-        window.resizeDocks(
-            [window.dock_command], [400], QtCore.Qt.Orientation.Horizontal
-        )
+        window.resizeDocks([window.dock_command], [400], QtCore.Qt.Orientation.Horizontal)
         for _ in range(6):
             qapp.processEvents()
         narrow = panel.pos_spins[0].width()
-        window.resizeDocks(
-            [window.dock_command], [760], QtCore.Qt.Orientation.Horizontal
-        )
+        window.resizeDocks([window.dock_command], [760], QtCore.Qt.Orientation.Horizontal)
         for _ in range(6):
             qapp.processEvents()
         wide = panel.pos_spins[0].width()
@@ -666,11 +658,14 @@ class TestTransformRollout:
             QtWidgets.QApplication.sendEvent(
                 field,
                 QtGui.QMouseEvent(
-                    kind, point, field.mapToGlobal(point),
+                    kind,
+                    point,
+                    field.mapToGlobal(point),
                     QtCore.Qt.MouseButton.LeftButton
                     if kind is not QtCore.QEvent.Type.MouseMove
                     else QtCore.Qt.MouseButton.NoButton,
-                    buttons, QtCore.Qt.KeyboardModifier.NoModifier,
+                    buttons,
+                    QtCore.Qt.KeyboardModifier.NoModifier,
                 ),
             )
         qapp.processEvents()
@@ -831,3 +826,60 @@ class TestThemeSwitching:
         assert load_saved_theme() == "carbon"
         apply_theme("slate", persist=True)
         assert load_saved_theme() == "slate"
+
+
+class TestOverlayDoesNotDisturbGLState:
+    """Regression: the QPainter overlays used to silently disable viewport MSAA.
+
+    ``QPainter`` on a ``QOpenGLWidget`` runs Qt's own OpenGL paint engine, which leaves
+    ``GL_MULTISAMPLE``, ``GL_BLEND`` and ``GL_DEPTH_TEST`` disabled and the blend source
+    factor switched to ``GL_ONE``. Nothing put multisampling or the blend factor back, so
+    from the *next* frame on the whole viewport rendered without anti-aliasing and drew
+    every alpha-blended line at full intensity -- and switching the overlay back off did
+    not undo it, because the damage was to context state rather than to the overlay.
+
+    The assertion is on rendered pixels rather than on GL enum state: it is what the user
+    sees, and it needs no platform-specific ``glIsEnabled`` binding to check.
+    """
+
+    @staticmethod
+    def _framebuffer(viewport: Any, qapp: QtWidgets.QApplication) -> Any:
+        viewport.update()
+        qapp.processEvents()
+        image = viewport.grabFramebuffer().convertToFormat(QtGui.QImage.Format.Format_RGB32)
+        width, height = image.width(), image.height()
+        raw = np.frombuffer(image.constBits(), np.uint8)
+        return raw.reshape(height, image.bytesPerLine() // 4, 4)[:, :width, :3].astype(np.int16)
+
+    def test_statistics_overlay_leaves_the_render_untouched(
+        self, window: MainWindow, qapp: QtWidgets.QApplication
+    ) -> None:
+        from xraysim.core.settings import settings
+
+        viewport = window.viewport
+        if not viewport.gl_available:
+            pytest.skip("no GL context")
+
+        settings().set("viewport.helpers.stats_overlay", False)
+        qapp.processEvents()
+        before = self._framebuffer(viewport, qapp)
+
+        settings().set("viewport.helpers.stats_overlay", True)
+        qapp.processEvents()
+        # Two frames: the state damage only ever showed up on the frame *after* the one
+        # that painted the overlay, so a single frame would have passed even when broken.
+        self._framebuffer(viewport, qapp)
+        during = self._framebuffer(viewport, qapp)
+
+        settings().set("viewport.helpers.stats_overlay", False)
+        qapp.processEvents()
+        after = self._framebuffer(viewport, qapp)
+
+        # The overlay box sits at the top left; compare the region it never draws into.
+        region = (slice(before.shape[0] // 2, None), slice(before.shape[1] // 2, None))
+        assert np.array_equal(during[region], before[region]), (
+            "enabling the statistics overlay changed the rendered image"
+        )
+        assert np.array_equal(after[region], before[region]), (
+            "disabling the statistics overlay did not restore the rendered image"
+        )
