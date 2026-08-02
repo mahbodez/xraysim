@@ -14,7 +14,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -26,6 +26,7 @@ from xraysim.detector.scatter import NoScatter, ScatterModel, scatter_to_primary
 from xraysim.render.aov import AOVSet
 from xraysim.render.backend import get_backend
 from xraysim.render.cache import RenderCache
+from xraysim.render.mpi import MPIBins, MPIConfig, MPIResult, build_mpi, plan_bins
 from xraysim.render.pass_geometry import RayBundle
 from xraysim.render.pass_spectral import SpectralPassConfig, spectral_pass
 from xraysim.source.heel import heel_angles_for_detector
@@ -33,7 +34,14 @@ from xraysim.source.heel import heel_angles_for_detector
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.scene import Scene
 
-__all__ = ["RenderResult", "RenderSettings", "auto_exposure", "build_ray_bundle", "render"]
+__all__ = [
+    "MPIConfig",
+    "RenderResult",
+    "RenderSettings",
+    "auto_exposure",
+    "build_ray_bundle",
+    "render",
+]
 
 logger = get_logger(__name__)
 
@@ -67,6 +75,9 @@ class RenderSettings:
     photon_counting: bool | None = None
     digitize: bool = True
 
+    mpi: MPIConfig | None = None
+    """Multi-Plane Image configuration. Only consulted when ``"mpi"`` is in ``aovs``."""
+
 
 @dataclass
 class RenderResult:
@@ -82,11 +93,42 @@ class RenderResult:
     spectral: Any = None
     response: Any = None
     sidecar: dict[str, Any] = field(default_factory=dict)
+    mpi: MPIResult | None = None
+    """The Multi-Plane Image, when ``"mpi"`` was requested. ``None`` otherwise."""
 
     @property
     def shape(self) -> tuple[int, int]:
         """Image shape ``(H, W)``."""
         return (int(self.intensity.shape[0]), int(self.intensity.shape[1]))
+
+    @property
+    def planes(self) -> NDArray[np.float64]:
+        """``(K, H, W)`` MPI planes. Raises if this render had no ``"mpi"`` AOV."""
+        return self._require_mpi().planes
+
+    @property
+    def carrier(self) -> NDArray[np.float64]:
+        """``(H, W)`` monochromatic carrier ``X_eff``, equal to ``planes.sum(axis=0)``."""
+        return self._require_mpi().carrier
+
+    @property
+    def plane_depths(self) -> NDArray[np.float64]:
+        """``(K,)`` signed plane offsets from the isocenter, ``zeta_k`` [mm]."""
+        return self._require_mpi().plane_depths_mm
+
+    @property
+    def plane_magnif(self) -> NDArray[np.float64]:
+        """``(K,)`` per-plane magnification ``m_k``."""
+        return self._require_mpi().plane_magnification
+
+    def _require_mpi(self) -> MPIResult:
+        """The MPI result, with an actionable error when it was never requested."""
+        if self.mpi is None:
+            raise AttributeError(
+                "this render has no Multi-Plane Image. Pass aovs=[..., 'mpi'] and, "
+                "optionally, mpi=xs.MPIConfig(...)"
+            )
+        return self.mpi
 
     def __getitem__(self, key: str) -> NDArray[Any]:
         """Access any output by name: ``"intensity"``, ``"lambda"``, ``"object_mask"``..."""
@@ -94,6 +136,8 @@ class RenderResult:
             return self.intensity
         if key == "intensity_raw":
             return self.intensity_raw
+        if key in ("planes", "carrier", "condition"):
+            return cast("NDArray[Any]", getattr(self._require_mpi(), key))
         if key == "mean_energy" and self.spectral is not None:
             return self.spectral.mean_transmitted_energy_kev  # type: ignore[no-any-return]
         if key == "n_eff" and self.response is not None:
@@ -172,7 +216,9 @@ def _git_commit() -> str | None:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True,
+            text=True,
+            timeout=5,
             cwd=Path(__file__).resolve().parent.parent.parent,
             check=False,
         )
@@ -190,6 +236,7 @@ def build_ray_bundle(
     resolution_scale: float = 1.0,
     seed: int = 0,
     source_offsets_mm: NDArray[np.float64] | None = None,
+    mpi_bins: MPIBins | None = None,
 ) -> RayBundle:
     """Generate the detector ray bundle (section 7.5).
 
@@ -246,6 +293,7 @@ def build_ray_bundle(
         shape_hw=(ny, nx),
         subsamples=subsamples,
         jitter_seed=seed,
+        mpi_bins=mpi_bins,
     )
 
 
@@ -279,9 +327,7 @@ def _geometry_terms(scene: Scene, shape_hw: tuple[int, int]) -> dict[str, Any]:
 
     # The anode-cathode axis is the detector's local +Y by convention.
     anode_axis = m[:3, 1] / max(float(np.linalg.norm(m[:3, 1])), 1e-12)
-    theta = heel_angles_for_detector(
-        pixel_world, source_pos, src_node.direction, anode_axis
-    )
+    theta = heel_angles_for_detector(pixel_world, source_pos, src_node.direction, anode_axis)
 
     sid = float(np.linalg.norm(det_node.transform.translation - source_pos))
     return {
@@ -333,9 +379,9 @@ def _spectral_config(
         if theta_hi - theta_lo > 1e-9:
             grid = np.linspace(theta_lo, theta_hi, N_HEEL_BINS)
             heel_lut = src.heel_transmission(grid, field_half_angle_rad=max(abs(theta_hi), 1e-3))
-            heel_index = np.clip(
-                np.searchsorted(grid, theta.ravel()), 0, N_HEEL_BINS - 1
-            ).astype(np.int64)
+            heel_index = np.clip(np.searchsorted(grid, theta.ravel()), 0, N_HEEL_BINS - 1).astype(
+                np.int64
+            )
 
     # ---- collimation ---------------------------------------------------------
     collimator_t = None
@@ -344,9 +390,7 @@ def _spectral_config(
         rel = pixel_world - det_node.transform.translation
         axis_u = m[:3, 0] / max(float(np.linalg.norm(m[:3, 0])), 1e-12)
         axis_v = m[:3, 1] / max(float(np.linalg.norm(m[:3, 1])), 1e-12)
-        collimator_t = src.collimation.transmission(
-            rel @ axis_u, rel @ axis_v, geo["sid_mm"]
-        )
+        collimator_t = src.collimation.transmission(rel @ axis_u, rel @ axis_v, geo["sid_mm"])
 
     scint = get_preset(det.scintillator)
     config = SpectralPassConfig(
@@ -416,7 +460,21 @@ def render(
         nx = max(round(nx * cfg.resolution_scale), 1)
         ny = max(round(ny * cfg.resolution_scale), 1)
     shape_hw = (ny, nx)
-    cache.check_geometry_key(scene, shape_hw, cfg.subsamples)
+
+    # ---------------------------------------------------------------- MPI planning
+    # Resolved before Pass A because the depth bins are an *input* to the geometry pass,
+    # and because a bad MPI configuration should fail in microseconds rather than after a
+    # full traversal.
+    want_mpi = "mpi" in cfg.aovs
+    mpi_config = cfg.mpi if cfg.mpi is not None else (MPIConfig() if want_mpi else None)
+    if want_mpi and cfg.focal_spot_mode == "accurate":
+        raise NotImplementedError(
+            "focal_spot_mode='accurate' averages Lambda over source positions, which have "
+            "different plane crossings, so the depth bins would not correspond to one "
+            "geometry. Use focal_spot_mode='fast' for MPI renders."
+        )
+    mpi_bins = plan_bins(scene, mpi_config) if want_mpi and mpi_config is not None else None
+    cache.check_geometry_key(scene, shape_hw, cfg.subsamples, mpi_bins)
 
     # ---------------------------------------------------------------- Pass A
     if cache.needs_geometry:
@@ -429,6 +487,7 @@ def render(
                 subsamples=cfg.subsamples,
                 resolution_scale=cfg.resolution_scale,
                 seed=cfg.seed,
+                mpi_bins=mpi_bins,
             )
             aov_set = backend.geometry_pass(scene, rays)
         cache.aovs = aov_set
@@ -510,6 +569,44 @@ def render(
     from xraysim.spectra.hvl import beam_quality
 
     quality = beam_quality(spectrum)
+
+    # ---------------------------------------------------------------- MPI
+    # After the detector chain, and deliberately reading only `aov_set` and the spectrum:
+    # scatter, noise, MTF, the grid and post-processing are all in scope here and none of
+    # them is passed on. Scattered photons have no depth of origin, so they cannot belong
+    # to a plane; the same argument disqualifies every other stage of the chain.
+    mpi_result: MPIResult | None = None
+    if want_mpi and mpi_config is not None and mpi_bins is not None:
+        if aov_set.lambda_bins is None:
+            raise RuntimeError(
+                f"backend {backend.name!r} produced no lambda_bins for an MPI render; "
+                "it does not implement depth binning"
+            )
+        if mpi_config.e_eff_kev is not None:
+            e_eff_kev = float(mpi_config.e_eff_kev)
+            e_eff_source = "explicit"
+        else:
+            e_eff_kev = float(quality.mean_energy_kev)
+            e_eff_source = "spectrum_mean_energy"
+        mpi_result = build_mpi(
+            aov_set.lambda_bins,
+            aov_set.lambda_,
+            mpi_bins,
+            scene.materials,
+            mpi_config,
+            e_eff_kev=e_eff_kev,
+            e_eff_source=e_eff_source,
+            condition=None if mpi_config.carrier_mode == "mono_consistent" else final,
+        )
+        mpi_result.metadata["bin_anchor"] = mpi_config.bin_anchor
+        mpi_result.metadata["bin_spacing"] = mpi_config.bin_spacing
+        mpi_result.metadata["end_plane_mass_fraction"] = _end_plane_fraction(mpi_result)
+        mpi_result.metadata["condition_is"] = (
+            "carrier (X_eff)"
+            if mpi_config.carrier_mode == "mono_consistent"
+            else "polychromatic render, full Pass B chain"
+        )
+
     sidecar = {
         "xraysim_version": __version__,
         "git_commit": _git_commit(),
@@ -550,6 +647,7 @@ def render(
             else "approximate kernel model, not a transport calculation",
         },
         "aov_summary": aov_set.summary(),
+        **({"mpi": mpi_result.to_dict()} if mpi_result is not None else {}),
         # Spec v2 section 5.8: the fully resolved settings, so a dataset is reproducible
         # from its metadata alone rather than from the config files that produced it.
         "settings": _resolved_settings(),
@@ -563,8 +661,11 @@ def render(
 
     logger.info(
         "render %dx%d: geometry %.1f ms, spectral %.1f ms, detector+post %.1f ms",
-        shape_hw[1], shape_hw[0],
-        (t_geom - t0) * 1e3, (t_spec - t_geom) * 1e3, (t_end - t_spec) * 1e3,
+        shape_hw[1],
+        shape_hw[0],
+        (t_geom - t0) * 1e3,
+        (t_spec - t_geom) * 1e3,
+        (t_end - t_spec) * 1e3,
     )
 
     return RenderResult(
@@ -574,7 +675,23 @@ def render(
         spectral=spectral,
         response=response,
         sidecar=sidecar,
+        mpi=mpi_result,
     )
+
+
+def _end_plane_fraction(result: MPIResult) -> float:
+    """Fraction of the carrier's total mass sitting in the two half-space end planes.
+
+    With ``bin_anchor="adaptive"`` the span covers the geometry, so this is whatever the
+    anatomy genuinely puts at its extremes. With ``bin_anchor="fixed"`` it is the number
+    that reveals a span narrower than the object: mass from outside the span piles into
+    the end planes, and nothing else in the output would say so.
+    """
+    total = float(result.planes.sum())
+    if total <= 0.0:
+        return 0.0
+    ends = float(result.planes[0].sum() + result.planes[-1].sum())
+    return ends / total
 
 
 def _resolved_settings() -> dict[str, Any]:
@@ -701,7 +818,5 @@ def auto_exposure(
 
     src.mas = mas
     src.invalidate()
-    logger.info(
-        "auto_exposure: %.3f mAs for %.2f uGy detector air kerma", mas, target_kerma_ugy
-    )
+    logger.info("auto_exposure: %.3f mAs for %.2f uGy detector air kerma", mas, target_kerma_ugy)
     return mas

@@ -14,7 +14,15 @@ AOV                dtype                             purpose
 ``object_mask``    ``uint8[H, W, N_obj]``            optional per-object ray coverage
 ``overflow``       ``uint8[H, W]``                   MAX_HITS exceeded
 ``path_length``    ``float32[H, W]``                 geometric path, for QA
+``lambda_bins``    ``float32[H, W, M, K]``           optional depth-binned mass thickness
 =================  ================================  ==========================================
+
+``lambda_bins`` is the Multi-Plane Image's raw product: the same line integral as
+``lambda``, partitioned across ``K`` fronto-parallel depth planes, so
+``lambda_bins.sum(axis=3) == lambda_`` exactly. It is stored ``(H, W, M, K)`` to match
+``lambda_``'s layout and the kernel's flat ``material * K + bin`` indexing; the
+``(M, K, H, W)`` order of the on-disk format is produced at the output boundary. See
+:mod:`xraysim.render.mpi`.
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ AOV_NAMES = (
     "object_mask",
     "overflow",
     "path_length",
+    "lambda_bins",
 )
 
 
@@ -51,6 +60,9 @@ class AOVSet:
         Names for the ``M`` axis, so a saved ``lambda`` buffer is self-describing.
     object_ids
         Node ids for the ``object_id`` values, likewise.
+    lambda_bins
+        ``(H, W, M, K)`` depth-binned mass thickness, present only when an MPI was
+        requested. ``None`` otherwise, so the ordinary render never pays for it.
     """
 
     lambda_: NDArray[np.float32]
@@ -60,6 +72,7 @@ class AOVSet:
     overflow: NDArray[np.uint8]
     path_length: NDArray[np.float32]
     object_mask: NDArray[np.uint8] | None = None
+    lambda_bins: NDArray[np.float32] | None = None
     material_names: list[str] = field(default_factory=list)
     object_ids: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -91,6 +104,13 @@ class AOVSet:
             if self.object_mask is None:
                 raise KeyError("object_mask was not requested for this render")
             return self.object_mask
+        if key == "lambda_bins":
+            if self.lambda_bins is None:
+                raise KeyError(
+                    "lambda_bins was not requested for this render; "
+                    "pass aovs=[..., 'mpi'] with an MPIConfig"
+                )
+            return self.lambda_bins
         try:
             value = getattr(self, key)
         except AttributeError as exc:

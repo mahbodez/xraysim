@@ -43,6 +43,7 @@ __version__ = "0.1.0"
 
 from xraysim.api import presets
 from xraysim.api.facade import (
+    MPIConfig,
     RenderResult,
     RenderSettings,
     auto_exposure,
@@ -65,6 +66,7 @@ __all__ = [
     "Filter",
     "HUMap",
     "HUSegment",
+    "MPIConfig",
     "Material",
     "MaterialDatabase",
     "RenderResult",

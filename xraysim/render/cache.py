@@ -38,6 +38,7 @@ from xraysim.core.logging_config import get_logger
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.scene import Scene
     from xraysim.render.aov import AOVSet
+    from xraysim.render.mpi import MPIBins
 
 __all__ = ["INVALIDATION_TABLE", "DirtyLevel", "RenderCache"]
 
@@ -139,14 +140,33 @@ class RenderCache:
         return self.dirty >= DirtyLevel.POST or self.response is None
 
     def geometry_key(
-        self, scene: Scene, shape_hw: tuple[int, int], subsamples: int
+        self,
+        scene: Scene,
+        shape_hw: tuple[int, int],
+        subsamples: int,
+        mpi_bins: MPIBins | None = None,
     ) -> tuple[Any, ...]:
         """Key describing everything Pass A depends on.
 
         Used to detect that a *different* render was requested (a resolution change, say)
         even when no scene change event fired.
+
+        The MPI depth bins belong here rather than in a second, parallel check: they are a
+        genuine Pass-A input, so turning MPI on, changing ``n_planes`` or moving a fixed
+        span must re-run the geometry pass through the same mechanism everything else
+        uses. ``None`` keys as ``None``, so an ordinary render's key is unchanged and
+        caches created before MPI existed still match.
         """
         parts: list[Any] = [shape_hw, subsamples, len(scene.materials)]
+        if mpi_bins is not None:
+            parts.append(
+                (
+                    mpi_bins.n_planes,
+                    round(float(mpi_bins.z_edges_mm[0]), 6),
+                    round(float(mpi_bins.z_edges_mm[-1]), 6),
+                    tuple(np.round(mpi_bins.axis_world, 8)),
+                )
+            )
         src = scene.source_node
         det = scene.detector_node
         if src is not None:
@@ -174,9 +194,15 @@ class RenderCache:
             parts.append((material.name, material.density))
         return tuple(parts)
 
-    def check_geometry_key(self, scene: Scene, shape_hw: tuple[int, int], subsamples: int) -> None:
+    def check_geometry_key(
+        self,
+        scene: Scene,
+        shape_hw: tuple[int, int],
+        subsamples: int,
+        mpi_bins: MPIBins | None = None,
+    ) -> None:
         """Invalidate Pass A if the geometry key changed since the last render."""
-        key = self.geometry_key(scene, shape_hw, subsamples)
+        key = self.geometry_key(scene, shape_hw, subsamples, mpi_bins)
         if self.key is not None and key != self.key:
             self.invalidate(DirtyLevel.GEOMETRY)
         self.key = key

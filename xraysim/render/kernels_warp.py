@@ -70,6 +70,72 @@ def _advance_eps(t: float) -> float:
 
 
 @wp.func
+def _accumulate_bins(
+    lambda_bins: wp.array2d(dtype=wp.float32),
+    ray: int,
+    mat: int,
+    n_bins: int,
+    density: float,
+    t_a: float,
+    t_b: float,
+    t_bin0: float,
+    dt_bin: float,
+):
+    """Distribute a uniform-density segment across the MPI depth planes.
+
+    Each piece is accumulated as ``density * sub_segment / 10`` -- the *same* expression,
+    in the same order, that the caller uses for the whole segment. Splitting at the
+    analytic plane crossings makes ``sum_k Lambda_{m,k} == Lambda_m`` hold because the
+    pieces are a partition of the segment, not samples of it. Interior boundaries cancel
+    exactly: consecutive plane crossings lie within a factor of two of each other at any
+    realistic SID, so Sterbenz's lemma makes each ``e_{k+1} - e_k`` exact even in float32.
+
+    The buffer is float32, like ``lambda_buf``. Accumulating it in float64 was tried and
+    changed the measured residual by not one bit, while costing 30% of the pass and double
+    the device scratch: the error this feature can incur is set by the boundary expression
+    above and by ``Lambda``'s own float32 accumulation, not by the width of this sum.
+
+    ``t_bin0`` and ``dt_bin`` are the first plane boundary and the boundary spacing
+    expressed in the ray's own parameter -- ``z_near / d_z`` and ``dz / d_z``. Uniform
+    ``z`` spacing stays uniform in ``t`` for a given ray, so the bin index is one division
+    rather than a search. Non-uniform spacing (``equal_mass``) would need an edge array
+    and a search here instead.
+
+    **The outer two planes are half-spaces, not slabs.** Plane 0 extends to ``-inf`` and
+    plane ``K-1`` to ``+inf``, so every unit of mass on the ray lands in exactly one plane
+    and ``sum_k Lambda_{m,k} == Lambda_m`` holds unconditionally -- for a fixed span that
+    does not cover the object, and for the volume march's last sample, whose segment
+    ``[t, t + dt]`` legitimately overhangs the volume's exit. Dropping that mass instead
+    would put a silent, configuration-dependent hole in the feature's headline guarantee.
+    The cost is that a ``bin_anchor="fixed"`` span narrower than the anatomy piles the
+    excess into its end planes; the facade reports end-plane occupancy so that cannot pass
+    unnoticed.
+
+    ``n_bins == 0`` disables the whole path, which is how an ordinary render pays nothing
+    for this beyond one predictable branch.
+    """
+    if n_bins > 0 and dt_bin > 0.0 and t_b > t_a:
+        k0 = wp.clamp(int(wp.floor((t_a - t_bin0) / dt_bin)), 0, n_bins - 1)
+        k1 = wp.clamp(int(wp.floor((t_b - t_bin0) / dt_bin)), 0, n_bins - 1)
+        for k in range(k0, k1 + 1):
+            # Both boundaries come from the SAME expression form, so the value this
+            # iteration uses for e1 is bit-identical to the one the next uses for e0.
+            # Writing e1 = e0 + dt_bin instead leaves them a rounding apart, which opens a
+            # ~1e-4 mm gap or overlap at every boundary; measured over 8 planes that put
+            # the sum constraint at 2.2e-6 relative, twice the tolerance it claims.
+            e0 = t_bin0 + dt_bin * float(k)
+            e1 = t_bin0 + dt_bin * float(k + 1)
+            if k == 0:
+                e0 = -1.0e30
+            if k == n_bins - 1:
+                e1 = 1.0e30
+            a = wp.max(t_a, e0)
+            b = wp.min(t_b, e1)
+            if b > a:
+                lambda_bins[ray, mat * n_bins + k] += density * (b - a) / 10.0
+
+
+@wp.func
 def _sample_density_trilinear(
     density: wp.array3d(dtype=wp.float16),
     nz: int,
@@ -119,9 +185,7 @@ def _sample_density_trilinear(
 
 
 @wp.func
-def _slab_intersect(
-    origin: wp.vec3, direction: wp.vec3, lo: wp.vec3, hi: wp.vec3
-) -> wp.vec2:
+def _slab_intersect(origin: wp.vec3, direction: wp.vec3, lo: wp.vec3, hi: wp.vec3) -> wp.vec2:
     """Slab-method AABB intersection; returns ``(t_enter, t_exit)``, empty if exit < enter.
 
     A zero direction component is handled by the infinities that ``1/0`` produces, which
@@ -176,11 +240,23 @@ def mesh_all_hits_kernel(
     overflow: wp.array(dtype=wp.uint8),
     path_length: wp.array(dtype=wp.float32),
     n_materials: int,
+    # --- MPI depth binning (n_bins == 0 disables) ------------------------------
+    lambda_bins: wp.array2d(dtype=wp.float32),
+    bin_axis: wp.vec3,
+    bin_z_near: float,
+    bin_dz: float,
+    n_bins: int,
 ):
     """All-hits traversal with a sorted interval sweep (section 6.4).
 
     Accumulates ``Lambda[material] += rho * segment_length / 10`` for the highest-priority
     object containing each segment, and writes the sorted hit list to scratch.
+
+    When ``n_bins > 0`` the same segment is additionally partitioned across the MPI depth
+    planes (:func:`_accumulate_bins`). The partition happens **inside** the priority sweep,
+    after the winning object for the interval has been resolved, so mesh/volume priority
+    compositing is respected per plane -- an implant lands in the plane it occupies, not in
+    whichever plane the volume it displaces would have put it.
     """
     ray = wp.tid()
 
@@ -198,6 +274,17 @@ def mesh_all_hits_kernel(
 
     t_near = 0.0
     t_far = total_len
+
+    # Analytic plane crossings: the planes are z = z_k from the source along `bin_axis`,
+    # so a ray with axial component d_z crosses them at t_k = z_k / d_z. Uniform in z
+    # implies uniform in t for this ray, hence one origin and one spacing.
+    t_bin0 = float(0.0)
+    dt_bin = float(0.0)
+    if n_bins > 0:
+        d_z = wp.dot(direction, bin_axis)
+        if d_z > 1.0e-9:
+            t_bin0 = bin_z_near / d_z
+            dt_bin = bin_dz / d_z
 
     # ---------------------------------------------------------------- gather hits
     count = int(0)
@@ -295,6 +382,17 @@ def mesh_all_hits_kernel(
                         # lambda = rho [g/cm^3] * L [mm] / 10  (units.mass_thickness)
                         contrib = mesh_density[winner] * seg / 10.0
                         lambda_buf[ray, mat] += contrib
+                        _accumulate_bins(
+                            lambda_bins,
+                            ray,
+                            mat,
+                            n_bins,
+                            mesh_density[winner],
+                            t_prev,
+                            t_i,
+                            t_bin0,
+                            dt_bin,
+                        )
                         weighted_sum += contrib * (0.5 * (t_prev + t_i))
                         weight_total += contrib
                         geometric_path += seg
@@ -330,6 +428,17 @@ def mesh_all_hits_kernel(
                 if mat >= 0 and mat < n_materials:
                     contrib = mesh_density[winner] * seg / 10.0
                     lambda_buf[ray, mat] += contrib
+                    _accumulate_bins(
+                        lambda_bins,
+                        ray,
+                        mat,
+                        n_bins,
+                        mesh_density[winner],
+                        hits_t[ray, count - 1],
+                        t_far,
+                        t_bin0,
+                        dt_bin,
+                    )
                     weight_total += contrib
                     weighted_sum += contrib * (0.5 * (hits_t[ray, count - 1] + t_far))
                     geometric_path += seg
@@ -372,6 +481,12 @@ def volume_march_kernel(
     path_length: wp.array(dtype=wp.float32),
     volume_object_id: int,
     n_materials: int,
+    # --- MPI depth binning (n_bins == 0 disables) ------------------------------
+    lambda_bins: wp.array2d(dtype=wp.float32),
+    bin_axis: wp.vec3,
+    bin_z_near: float,
+    bin_dz: float,
+    n_bins: int,
 ):
     """Fixed-step ray march with mesh-volume compositing (sections 5.3 and 6.5).
 
@@ -382,6 +497,12 @@ def volume_march_kernel(
     Compositing: a moving pointer walks the (already sorted) mesh hit list in lockstep
     with the march, so deciding whether a sample lies inside a higher-priority mesh
     interval is amortised O(1) per sample rather than O(number of hits).
+
+    MPI binning treats each sample as the segment ``[t, t + dt]`` it already integrates
+    over -- the same left-rectangle rule, partitioned. A sample straddling a plane
+    boundary is split at it rather than being assigned wholesale to the plane its sample
+    point happens to land in, which removes a +/- dt/2 quantisation from the plane
+    profiles at no cost to additivity.
     """
     ray = wp.tid()
 
@@ -416,6 +537,14 @@ def volume_march_kernel(
         lo[1] + float(ny) * vol_spacing[1],
         lo[2] + float(nz) * vol_spacing[2],
     )
+
+    t_bin0 = float(0.0)
+    dt_bin = float(0.0)
+    if n_bins > 0:
+        d_z = wp.dot(direction, bin_axis)
+        if d_z > 1.0e-9:
+            t_bin0 = bin_z_near / d_z
+            dt_bin = bin_dz / d_z
 
     span = _slab_intersect(o_local, d_local, lo, hi)
     t_enter = wp.max(span[0], 0.0)
@@ -488,6 +617,17 @@ def volume_march_kernel(
                     if mat >= 0 and mat < n_materials:
                         contrib = rho * dt / 10.0
                         lambda_buf[ray, mat] += contrib
+                        _accumulate_bins(
+                            lambda_bins,
+                            ray,
+                            mat,
+                            n_bins,
+                            rho,
+                            t,
+                            t + dt,
+                            t_bin0,
+                            dt_bin,
+                        )
                         weighted_sum += contrib * t
                         weight_total += contrib
                         if accum_first < 0.0:

@@ -23,6 +23,7 @@ from numpy.typing import NDArray
 from xraysim.core.logging_config import get_logger
 from xraysim.core.nodes import MeshNode, VolumeNode
 from xraysim.render.aov import AOVSet
+from xraysim.render.mpi import MPIBins
 
 if TYPE_CHECKING:  # pragma: no cover
     from xraysim.core.scene import Scene
@@ -54,6 +55,9 @@ class RayBundle:
         for pixel supersampling.
     shape_hw
         Image shape the flat ray list reshapes to.
+    mpi_bins
+        When set, the geometry pass additionally partitions ``Lambda`` across these depth
+        planes into the ``lambda_bins`` AOV. ``None`` leaves the pass exactly as it was.
     """
 
     origins: NDArray[np.float64]
@@ -61,6 +65,7 @@ class RayBundle:
     shape_hw: tuple[int, int]
     subsamples: int = 1
     jitter_seed: int = 0
+    mpi_bins: MPIBins | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -191,15 +196,26 @@ class WarpBackend:
         self._scratch.clear()
 
     # ------------------------------------------------------------------ scratch
-    def _get_scratch(self, n_rays: int, n_materials: int) -> dict[str, Any]:
-        """Allocate (or reuse) the per-chunk scratch buffers."""
+    def _get_scratch(self, n_rays: int, n_materials: int, n_bins: int = 0) -> dict[str, Any]:
+        """Allocate (or reuse) the per-chunk scratch buffers.
+
+        The depth-bin buffer is ``n_bins`` times the size of ``lambda`` and is the only
+        allocation here that scales with a user-facing knob, so it is keyed like the rest
+        and sized to one, not zero, when MPI is off -- Warp rejects null arrays.
+        """
         wp = self._warp()
-        key = f"{n_rays}:{n_materials}"
+        key = f"{n_rays}:{n_materials}:{n_bins}"
         if self._scratch.get("_key") == key:
             return self._scratch
         dev = self.device()
         self._scratch = {
             "_key": key,
+            # K times the size of `lambda`, so it dominates this pass's memory traffic
+            # whenever MPI is on. float32 deliberately: float64 was measured to change the
+            # sum-constraint residual by zero bits and cost 30%.
+            "lambda_bins": wp.zeros(
+                (n_rays, n_materials * n_bins if n_bins else 1), dtype=wp.float32, device=dev
+            ),
             "hits_t": wp.zeros((n_rays, MAX_HITS), dtype=wp.float32, device=dev),
             "hits_obj": wp.zeros((n_rays, MAX_HITS), dtype=wp.int32, device=dev),
             "hits_sign": wp.zeros((n_rays, MAX_HITS), dtype=wp.int32, device=dev),
@@ -284,8 +300,31 @@ class WarpBackend:
         out_overflow = np.zeros(n_rays_total, dtype=np.uint8)
         out_path = np.zeros(n_rays_total, dtype=np.float32)
 
+        # ---- MPI depth binning -------------------------------------------------
+        bins = rays.mpi_bins
+        n_bins = bins.n_planes if bins is not None else 0
+        out_lambda_bins: NDArray[np.float32] | None = None
+        if bins is not None:
+            bin_axis = wp.vec3(*[float(v) for v in bins.axis_world])
+            bin_z_near = float(bins.z_edges_mm[0])
+            bin_dz = float(bins.dz_mm)
+            host_bins = np.zeros((n_rays_total, n_materials * n_bins), dtype=np.float32)
+            out_lambda_bins = host_bins
+            # Logged because this is the one allocation here that scales with a
+            # user-facing knob: K times the size of Lambda, and quadratic in resolution.
+            logger.info(
+                "MPI binning enabled: %d planes over %.1f mm, host buffer %.1f MB",
+                n_bins,
+                bins.thickness_mm,
+                host_bins.nbytes / 1e6,
+            )
+        else:
+            bin_axis = wp.vec3(0.0, 0.0, 1.0)
+            bin_z_near = 0.0
+            bin_dz = 0.0
+
         chunk = min(self.chunk_rays, max(n_rays_total, 1))
-        scratch = self._get_scratch(chunk, n_materials)
+        scratch = self._get_scratch(chunk, n_materials, n_bins)
 
         for start in range(0, n_rays_total, chunk):
             stop = min(start + chunk, n_rays_total)
@@ -294,6 +333,8 @@ class WarpBackend:
             # Reset only the outputs; the hit scratch is fully rewritten per ray.
             for key in ("lambda", "depth_weighted", "path_length", "overflow", "hits_count"):
                 scratch[key].zero_()
+            if n_bins:
+                scratch["lambda_bins"].zero_()
             scratch["depth_first"].fill_(-1.0)
             scratch["object_id"].fill_(-1)
 
@@ -307,13 +348,33 @@ class WarpBackend:
                 K.mesh_all_hits_kernel,
                 dim=n,
                 inputs=[
-                    d_origins, d_targets, per_ray_origin,
-                    d_mesh_ids, d_inv, d_mat, d_pri, d_den, d_wt, n_meshes,
-                    scratch["hits_t"], scratch["hits_obj"], scratch["hits_sign"],
-                    scratch["hits_count"], scratch["depth"],
-                    scratch["lambda"], scratch["depth_first"], scratch["depth_weighted"],
-                    scratch["object_id"], scratch["overflow"], scratch["path_length"],
+                    d_origins,
+                    d_targets,
+                    per_ray_origin,
+                    d_mesh_ids,
+                    d_inv,
+                    d_mat,
+                    d_pri,
+                    d_den,
+                    d_wt,
+                    n_meshes,
+                    scratch["hits_t"],
+                    scratch["hits_obj"],
+                    scratch["hits_sign"],
+                    scratch["hits_count"],
+                    scratch["depth"],
+                    scratch["lambda"],
+                    scratch["depth_first"],
+                    scratch["depth_weighted"],
+                    scratch["object_id"],
+                    scratch["overflow"],
+                    scratch["path_length"],
                     n_materials,
+                    scratch["lambda_bins"],
+                    bin_axis,
+                    bin_z_near,
+                    bin_dz,
+                    n_bins,
                 ],
                 device=dev,
             )
@@ -326,20 +387,36 @@ class WarpBackend:
                     K.volume_march_kernel,
                     dim=n,
                     inputs=[
-                        d_origins, d_targets, per_ray_origin,
-                        dens, mat,
+                        d_origins,
+                        d_targets,
+                        per_ray_origin,
+                        dens,
+                        mat,
                         wp.mat44(inv.flatten().tolist()),
                         wp.vec3(*[float(v) for v in vnode.origin_mm]),
                         wp.vec3(*[float(v) for v in vnode.spacing_mm]),
                         int(vnode.priority),
                         float(step),
                         int(rays.jitter_seed),
-                        scratch["hits_t"], scratch["hits_obj"], scratch["hits_sign"],
-                        scratch["hits_count"], scratch["depth"], d_pri, n_meshes,
-                        scratch["lambda"], scratch["depth_first"], scratch["depth_weighted"],
-                        scratch["object_id"], scratch["path_length"],
+                        scratch["hits_t"],
+                        scratch["hits_obj"],
+                        scratch["hits_sign"],
+                        scratch["hits_count"],
+                        scratch["depth"],
+                        d_pri,
+                        n_meshes,
+                        scratch["lambda"],
+                        scratch["depth_first"],
+                        scratch["depth_weighted"],
+                        scratch["object_id"],
+                        scratch["path_length"],
                         n_meshes + vol_index,
                         n_materials,
+                        scratch["lambda_bins"],
+                        bin_axis,
+                        bin_z_near,
+                        bin_dz,
+                        n_bins,
                     ],
                     device=dev,
                 )
@@ -351,6 +428,8 @@ class WarpBackend:
             out_object_id[start:stop] = scratch["object_id"].numpy()[:n]
             out_overflow[start:stop] = scratch["overflow"].numpy()[:n]
             out_path[start:stop] = scratch["path_length"].numpy()[:n]
+            if out_lambda_bins is not None:
+                out_lambda_bins[start:stop] = scratch["lambda_bins"].numpy()[:n]
 
         h, w = rays.shape_hw
         n_sub = rays.subsamples
@@ -362,9 +441,14 @@ class WarpBackend:
                 return a.reshape(h, w, n_sub * n_sub, *rest)
 
             out_lambda_i = collapse(out_lambda, n_materials).mean(axis=2)
-            depth_first_i = np.where(
-                (dfr := collapse(out_depth_first)) < 0, np.nan, dfr
+            # Averaging the depth bins across sub-samples is the same operation applied to
+            # Lambda, and averaging is linear, so the sum constraint survives it exactly.
+            bins_i = (
+                collapse(out_lambda_bins, n_materials * n_bins).mean(axis=2)
+                if out_lambda_bins is not None
+                else None
             )
+            depth_first_i = np.where((dfr := collapse(out_depth_first)) < 0, np.nan, dfr)
             with np.errstate(invalid="ignore"):
                 depth_first_i = np.nan_to_num(np.nanmean(depth_first_i, axis=2), nan=-1.0)
             depth_weighted_i = collapse(out_depth_weighted).mean(axis=2)
@@ -373,6 +457,11 @@ class WarpBackend:
             path_i = collapse(out_path).mean(axis=2)
         else:
             out_lambda_i = out_lambda.reshape(h, w, n_materials)
+            bins_i = (
+                out_lambda_bins.reshape(h, w, n_materials * n_bins)
+                if out_lambda_bins is not None
+                else None
+            )
             depth_first_i = out_depth_first.reshape(h, w)
             depth_weighted_i = out_depth_weighted.reshape(h, w)
             object_id_i = out_object_id.reshape(h, w)
@@ -387,6 +476,11 @@ class WarpBackend:
             object_id=np.ascontiguousarray(object_id_i, dtype=np.int32),
             overflow=np.ascontiguousarray(overflow_i, dtype=np.uint8),
             path_length=np.ascontiguousarray(path_i, dtype=np.float32),
+            lambda_bins=(
+                np.ascontiguousarray(bins_i.reshape(h, w, n_materials, n_bins), dtype=np.float32)
+                if bins_i is not None
+                else None
+            ),
             material_names=list(scene.materials.names),
             object_ids=object_ids,
         )
@@ -408,10 +502,16 @@ class WarpBackend:
                 "MAX_HITS (%d) exceeded on %d of %d pixels. Those pixels are physically "
                 "wrong. Inspect the 'overflow' AOV; raise MAX_HITS in kernels_warp.py if "
                 "the scene genuinely has that much nested geometry.",
-                MAX_HITS, aovs.overflow_count, n_rays_total,
+                MAX_HITS,
+                aovs.overflow_count,
+                n_rays_total,
             )
         logger.info(
             "geometry pass: %d rays, %d mesh(es), %d volume(s) in %.1f ms on %s",
-            n_rays_total, n_meshes, len(volumes), elapsed * 1e3, self.device_description(),
+            n_rays_total,
+            n_meshes,
+            len(volumes),
+            elapsed * 1e3,
+            self.device_description(),
         )
         return aovs

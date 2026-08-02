@@ -38,6 +38,41 @@ MAX_HITS = 64
 VOLUME_STEP_FRACTION = 0.5
 
 
+def _accumulate_bins(
+    bins_row: NDArray[np.float64],
+    mat: int,
+    n_bins: int,
+    density: float,
+    t_a: float,
+    t_b: float,
+    t_bin0: float,
+    dt_bin: float,
+) -> None:
+    """Depth-bin one uniform-density segment; mirrors ``kernels_warp._accumulate_bins``.
+
+    Deliberately written the same way rather than vectorised: this module exists to
+    disagree with the Warp kernel when one of them is wrong, and a cleverer formulation
+    here would make an agreement mean less than it does.
+    """
+    if n_bins <= 0 or dt_bin <= 0.0 or t_b <= t_a:
+        return
+    k0 = int(min(max(np.floor((t_a - t_bin0) / dt_bin), 0), n_bins - 1))
+    k1 = int(min(max(np.floor((t_b - t_bin0) / dt_bin), 0), n_bins - 1))
+    for k in range(k0, k1 + 1):
+        # Same expression form for both boundaries, so adjacent pieces telescope exactly.
+        e0 = t_bin0 + dt_bin * k
+        e1 = t_bin0 + dt_bin * (k + 1)
+        # The outer planes are half-spaces, so every unit of mass lands in exactly one.
+        if k == 0:
+            e0 = -1.0e30
+        if k == n_bins - 1:
+            e1 = 1.0e30
+        a = max(t_a, e0)
+        b = min(t_b, e1)
+        if b > a:
+            bins_row[mat * n_bins + k] += mass_thickness(density, b - a)
+
+
 class NumpyBackend:
     """Reference geometry pass in NumPy."""
 
@@ -76,6 +111,13 @@ class NumpyBackend:
         overflow = np.zeros(n_rays, dtype=np.uint8)
         path_length = np.zeros(n_rays, dtype=np.float64)
 
+        bins = rays.mpi_bins
+        n_bins = bins.n_planes if bins is not None else 0
+        lam_bins = np.zeros((n_rays, n_materials * n_bins), dtype=np.float64) if n_bins else None
+        bin_axis = np.asarray(bins.axis_world, dtype=np.float64) if bins is not None else None
+        bin_z_near = float(bins.z_edges_mm[0]) if bins is not None else 0.0
+        bin_dz = float(bins.dz_mm) if bins is not None else 0.0
+
         mesh_data = [
             (
                 node,
@@ -97,6 +139,15 @@ class NumpyBackend:
             if total < 1e-9:
                 continue
             direction = delta / total
+
+            # Analytic plane crossings: t_k = z_k / d_z (see render/mpi.py).
+            t_bin0 = 0.0
+            dt_bin = 0.0
+            if n_bins and bin_axis is not None:
+                d_z = float(direction @ bin_axis)
+                if d_z > 1e-9:
+                    t_bin0 = bin_z_near / d_z
+                    dt_bin = bin_dz / d_z
 
             hits: list[tuple[float, int, int]] = []
             for obj, (node, inv, _mat, _pri, _den) in enumerate(mesh_data):
@@ -121,12 +172,21 @@ class NumpyBackend:
                     if seg > 0:
                         inside = np.nonzero(depth > 0)[0]
                         if inside.size:
-                            winner = int(
-                                inside[np.argmax([mesh_data[o][3] for o in inside])]
-                            )
+                            winner = int(inside[np.argmax([mesh_data[o][3] for o in inside])])
                             _n, _inv, mat, _pri, den = mesh_data[winner]
                             contrib = mass_thickness(den, seg)
                             lam[i, mat] += contrib
+                            if lam_bins is not None:
+                                _accumulate_bins(
+                                    lam_bins[i],
+                                    mat,
+                                    n_bins,
+                                    den,
+                                    hits[k - 1][0],
+                                    t_k,
+                                    t_bin0,
+                                    dt_bin,
+                                )
                             weighted_sum += contrib * 0.5 * (t_k + hits[k - 1][0])
                             weight_total += contrib
                             path_length[i] += seg
@@ -140,7 +200,19 @@ class NumpyBackend:
 
             for vol_index, vnode in enumerate(volumes):
                 contrib_first, w_sum, w_tot, marched = self._march_volume(
-                    vnode, origin, direction, total, lam[i], hits, mesh_data, rng_seed, i
+                    vnode,
+                    origin,
+                    direction,
+                    total,
+                    lam[i],
+                    hits,
+                    mesh_data,
+                    rng_seed,
+                    i,
+                    bins_row=None if lam_bins is None else lam_bins[i],
+                    n_bins=n_bins,
+                    t_bin0=t_bin0,
+                    dt_bin=dt_bin,
                 )
                 path_length[i] += marched
                 w_sum_total = w_sum
@@ -158,6 +230,11 @@ class NumpyBackend:
         n_sub = rays.subsamples
         if n_sub > 1:
             lam_i = lam.reshape(h, w, n_sub * n_sub, n_materials).mean(axis=2)
+            bins_i = (
+                lam_bins.reshape(h, w, n_sub * n_sub, n_materials * n_bins).mean(axis=2)
+                if lam_bins is not None
+                else None
+            )
             df_i = depth_first.reshape(h, w, n_sub * n_sub).max(axis=2)
             dw_i = depth_weighted.reshape(h, w, n_sub * n_sub).mean(axis=2)
             oid_i = object_id.reshape(h, w, n_sub * n_sub)[:, :, 0]
@@ -165,6 +242,7 @@ class NumpyBackend:
             pl_i = path_length.reshape(h, w, n_sub * n_sub).mean(axis=2)
         else:
             lam_i = lam.reshape(h, w, n_materials)
+            bins_i = lam_bins.reshape(h, w, n_materials * n_bins) if lam_bins is not None else None
             df_i = depth_first.reshape(h, w)
             dw_i = depth_weighted.reshape(h, w)
             oid_i = object_id.reshape(h, w)
@@ -180,6 +258,11 @@ class NumpyBackend:
             object_id=oid_i.astype(np.int32),
             overflow=ov_i.astype(np.uint8),
             path_length=pl_i.astype(np.float32),
+            lambda_bins=(
+                np.ascontiguousarray(bins_i.reshape(h, w, n_materials, n_bins), dtype=np.float32)
+                if bins_i is not None
+                else None
+            ),
             material_names=list(scene.materials.names),
             object_ids=[n.node_id for n in meshes] + [v.node_id for v in volumes],
             metadata={
@@ -194,8 +277,10 @@ class NumpyBackend:
     @staticmethod
     def _make_intersector(
         node: Any,
-    ) -> Callable[[NDArray[np.float64], NDArray[np.float64], float],
-                 tuple[NDArray[np.float64], NDArray[np.int64]]]:
+    ) -> Callable[
+        [NDArray[np.float64], NDArray[np.float64], float],
+        tuple[NDArray[np.float64], NDArray[np.int64]],
+    ]:
         """Build a per-mesh all-hits ray intersector using trimesh's BVH."""
         import trimesh
 
@@ -238,6 +323,11 @@ class NumpyBackend:
         mesh_data: list[Any],
         seed: int,
         ray_index: int,
+        *,
+        bins_row: NDArray[np.float64] | None = None,
+        n_bins: int = 0,
+        t_bin0: float = 0.0,
+        dt_bin: float = 0.0,
     ) -> tuple[float, float, float, float]:
         """Fixed-step march for one volume; mirrors ``volume_march_kernel``."""
         inv = vnode.transform.inverse_matrix()
@@ -300,6 +390,8 @@ class NumpyBackend:
                         mat = int(material[idx[2], idx[1], idx[0]])
                         contrib = mass_thickness(rho, dt)
                         lam_row[mat] += contrib
+                        if bins_row is not None:
+                            _accumulate_bins(bins_row, mat, n_bins, rho, t, t + dt, t_bin0, dt_bin)
                         w_sum += contrib * t
                         w_tot += contrib
                         if first < 0:
@@ -320,6 +412,4 @@ def _trilinear(volume: NDArray[np.float64], g: NDArray[np.float64]) -> float:
     c10 = volume[z0, y1, x0] * (1 - fx) + volume[z0, y1, x1] * fx
     c01 = volume[z1, y0, x0] * (1 - fx) + volume[z1, y0, x1] * fx
     c11 = volume[z1, y1, x0] * (1 - fx) + volume[z1, y1, x1] * fx
-    return float(
-        (c00 * (1 - fy) + c10 * fy) * (1 - fz) + (c01 * (1 - fy) + c11 * fy) * fz
-    )
+    return float((c00 * (1 - fy) + c10 * fy) * (1 - fz) + (c01 * (1 - fy) + c11 * fy) * fz)
