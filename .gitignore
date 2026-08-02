@@ -24,3 +24,8 @@ dataset/
 # Large downloaded raw data (regenerate with tools/build_xcom_tables.py)
 tools/_cache/
 todo.md
+.claude/
+.cursor/
+.github/
+graphify-out/
+template-scene.json
